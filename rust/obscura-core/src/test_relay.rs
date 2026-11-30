@@ -50,6 +50,8 @@ pub struct TestRelay {
     client_secret_key: [u8; 32],
     pub exit_public_key: PublicKey,
     tcp_tls_counts: Arc<TcpTlsCounts>,
+    /// The next answers of the QUIC exit that the path loses.
+    lost_quic_answers: Arc<AtomicUsize>,
     _servers: [AbortOnDrop; 3],
 }
 
@@ -93,12 +95,14 @@ impl TestRelay {
         let endpoint = quinn::Endpoint::new(endpoint_config, Some(server_config), socket, quinn::default_runtime().unwrap()).unwrap();
         let addr = endpoint.local_addr().unwrap();
         let new_exit = move || Tunn::new(StaticSecret::from(exit_secret_key), client_public_key, None, None, rand::random(), None).unwrap();
+        let lost_quic_answers = Arc::new(AtomicUsize::new(0));
+        let lost = lost_quic_answers.clone();
         let quic_server = AbortOnDrop::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let exit = new_exit();
+                let (exit, lost) = (new_exit(), lost.clone());
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
-                    tokio::spawn(serve_exit(connection.clone(), exit));
+                    tokio::spawn(serve_exit(connection.clone(), exit, lost));
                     let _ = serve_control_stream(&connection).await;
                     connection.closed().await;
                 });
@@ -133,8 +137,14 @@ impl TestRelay {
             client_secret_key,
             exit_public_key,
             tcp_tls_counts,
+            lost_quic_answers,
             _servers: [quic_server, tcp_tls_server, udp_server],
         }
+    }
+
+    /// The QUIC exit's next `count` answers get lost on the way to the client, as datagrams on a lossy path.
+    pub fn lose_quic_answers(&self, count: usize) {
+        self.lost_quic_answers.store(count, Ordering::Relaxed);
     }
 
     /// Waits until the client answered every relay op of the TCP/TLS server with OK, and returns their number.
@@ -181,8 +191,8 @@ async fn serve_control_stream(connection: &quinn::Connection) -> io::Result<()> 
     }
 }
 
-/// The exit behind the QUIC server.
-async fn serve_exit(connection: quinn::Connection, mut exit: Tunn) {
+/// The exit behind the QUIC server. It drops the first `lost` answers.
+async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>) {
     let mut fragments = WgFragmentBuffer::new(NonZeroU32::new(1000).unwrap(), 1540);
     while let Ok(datagram) = connection.read_datagram().await {
         let wg_message = match fragments.reassemble(datagram) {
@@ -190,7 +200,9 @@ async fn serve_exit(connection: quinn::Connection, mut exit: Tunn) {
             ReassembleResult::UnmatchedFragment { .. } => continue,
         };
         for answer in exit_answers(&mut exit, &wg_message) {
-            let _ = connection.send_datagram(answer);
+            if lost.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                let _ = connection.send_datagram(answer);
+            }
         }
     }
 }

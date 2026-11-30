@@ -50,8 +50,10 @@ use crate::tokio::AbortOnDrop;
 use crate::wake_instant::WakeInstant;
 use crate::wg_control_message_header::{WgControlMessageHeader, WgMessageDirection};
 
-/// QUIC and TCP/TLS mode, as upstream: one initiation, sent 25 times (2.5 s).
-const WG_FIRST_HANDSHAKE: FirstHandshake = FirstHandshake { sends: 25, sends_per_initiation: 25 };
+/// QUIC and TCP/TLS mode: 25 sends (2.5 s), as upstream, but a new initiation each second, as in Speed mode. Upstream
+/// sends one initiation 25 times, and the exit answers only the first copy that it gets: after a lost response the
+/// other copies stayed unanswered and the connect failed (Ombra patch P44, review 2026-11-30 F4).
+const WG_FIRST_HANDSHAKE: FirstHandshake = FirstHandshake { sends: 25, sends_per_initiation: 10 };
 const WG_FIRST_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Speed mode (Ombra patch P5): 5 s without an answer from the exit, then the connect fails with `udpHandshakeFailed`.
 /// The exit drops copies of an initiation that it already answered (replay protection), so after a lost response only
@@ -1915,6 +1917,21 @@ mod tests {
         assert_eq!(wg_state.tick_stats.wg_tx_fragmented_count.0, 0);
         assert_eq!(wg_state.tick_stats.wg_rx_fragment_reassembled_count.0, 0);
         assert!(wg_state.fragment_buffer.is_some());
+    }
+
+    /// The exit drops copies of an initiation that it already answered, so a lost response needs a new initiation also
+    /// in Stealth mode (review 2026-11-30, F4). Before, the 25 copies of one initiation all went unanswered.
+    #[tokio::test]
+    async fn quic_handshake_survives_a_lost_response() {
+        let relay = TestRelay::spawn();
+        relay.lose_quic_answers(1);
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false };
+        let handshaking = start_quic(&relay, relay.addr, tuning).await;
+        let started = Instant::now();
+        let conn = connect_over(&relay, handshaking).await;
+        assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+        let packets = [echo_request(1, usize::from(TUNNEL_MTU))];
+        assert_eq!(round_trip(&conn, &packets).await, [1].into());
     }
 
     #[tokio::test]
