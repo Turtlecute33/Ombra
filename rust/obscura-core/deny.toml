@@ -18,4 +18,10 @@ ignore = [
     # chrono 0.4.44 (timestamps in the debug bundle and config backups, and through logroller): the
     # advisory is about its maintenance, not about a defect, and has no version with a fix.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained notice with no defect; no version with a fix" },
+    # curve25519-dalek 4.1.3 (through x25519-dalek, for WireGuard): only its AVX-512
+    # backend gives wrong results, and 4.1.3 uses that backend only when built with
+    # a nightly compiler and run on an x86-64 CPU with AVX-512. The core builds with
+    # stable Rust 1.89 for arm64 Android. The advisory also says that the x-only
+    # multiplication of x25519 is not affected, and ed25519-dalek is not in the build.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only (nightly, x86-64); the core builds on stable for arm64" },
 ]
