@@ -29,7 +29,8 @@ Android 16 or newer (API 36), arm64.
 **Control**
 
 - Choose the entry relay and the exit: country, city, server or "Fastest". Pin favourites.
-- Three protocols: Stealth (WireGuard in QUIC), Speed (WireGuard over UDP), TCP/TLS.
+- Three protocols: Stealth (WireGuard in QUIC, with packet padding by default), Speed (WireGuard over
+  UDP), TCP/TLS.
 - DNS content blocking, custom DNS servers, split tunnelling, local network access, MTU options.
 - Kill switch status, Quick Settings tile, shortcuts.
 
