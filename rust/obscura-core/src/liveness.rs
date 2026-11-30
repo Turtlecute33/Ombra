@@ -73,6 +73,12 @@ struct SentPing {
 }
 
 impl LivenessChecker {
+    /// Whether some busy probes are large (B1 guard 2).
+    #[cfg(test)]
+    pub(crate) fn checks_large_probes(&self) -> bool {
+        self.large_probe_mtu.is_some()
+    }
+
     pub fn new(mtu: u16, large_probe_mtu: Option<u16>, client_ip: Ipv4Addr, ping_target_ip: Ipv4Addr) -> Self {
         Self {
             next_id_seq: 0,

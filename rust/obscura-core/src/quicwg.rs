@@ -356,7 +356,10 @@ impl QuicWgConn {
         ping_target_ip_v4: Ipv4Addr,
         token: Uuid,
     ) -> Result<Self, QuicWgConnectError> {
-        let mtu_floor = relay_handshaking.mtu_floor();
+        // With padding every packet has the size of the floor, so a small probe tests the same size as a large one, and
+        // large probes can only add losses to the count of guard 2 (Ombra patch P46). A path that drops full-size
+        // packets then loses all packets, and the liveness check ends the tunnel.
+        let large_probes = relay_handshaking.mtu_floor() && !relay_handshaking.pads_to_mtu();
         let transport = relay_handshaking.authenticate(token).await?.into_wg_transport();
         tracing::info!(message_id = "UROUZerU", "completed handshake with relay");
         Self::connect_over(
@@ -365,7 +368,7 @@ impl QuicWgConn {
             exit_public_key,
             client_ip_v4,
             ping_target_ip_v4,
-            mtu_floor.then_some(TUNNEL_MTU),
+            large_probes.then_some(TUNNEL_MTU),
             WG_FIRST_HANDSHAKE,
         )
         .await
@@ -1138,6 +1141,11 @@ impl QuicWgConnHandshaking {
     /// Whether the QUIC connection keeps a UDP payload size of at least 1350 bytes (Ombra patch P4, B1).
     pub fn mtu_floor(&self) -> bool {
         self.mtu_floor
+    }
+
+    /// Whether quinn pads every packet to the MTU (`quicFramePadding`).
+    fn pads_to_mtu(&self) -> bool {
+        matches!(&self.transport, Transport::Quic { conn, .. } if conn.quic_tuning().frame_padding)
     }
 
     pub async fn measure_rtt(&mut self) -> Result<Duration, QuicWgConnectError> {
@@ -1944,6 +1952,20 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
         let packets = [echo_request(1, usize::from(TUNNEL_MTU))];
         assert_eq!(round_trip(&conn, &packets).await, [1].into());
+    }
+
+    /// Ombra patch P46: with padding, small probes have the size of large ones, so there are no large probes.
+    #[tokio::test]
+    async fn large_probes_only_with_the_floor_and_without_padding() {
+        let relay = TestRelay::spawn();
+        for (frame_padding, mtu, large_probes) in [
+            (false, MtuPolicy::Floor, true),
+            (true, MtuPolicy::Floor, false),
+            (false, MtuPolicy::Discover, false),
+        ] {
+            let conn = connect(&relay, relay.addr, QuicTuning { frame_padding, mtu, ack_frequency: false }).await;
+            assert_eq!(conn.wg_state.lock().unwrap().liveness_checker.checks_large_probes(), large_probes);
+        }
     }
 
     #[tokio::test]
