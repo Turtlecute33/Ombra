@@ -49,16 +49,16 @@ class SettingsEditorTest {
     fun aChangeShowsBeforeTheCoreConfirmsIt() = runTest {
         val release = CompletableDeferred<Unit>()
         val editor = editor(SlowCore(core, release))
-        val change = async { editor.update { it.copy(padding = true) } }
+        val change = async { editor.update { it.copy(forceSmallMtu = true) } }
         runCurrent()
-        assertEquals(true, editor.settings.value?.padding)
-        assertEquals(false, core.settings.value?.padding)
+        assertEquals(true, editor.settings.value?.forceSmallMtu)
+        assertEquals(false, core.settings.value?.forceSmallMtu)
 
         release.complete(Unit)
         change.await()
         runCurrent()
-        assertEquals(true, core.settings.value?.padding)
-        assertEquals(true, editor.settings.value?.padding)
+        assertEquals(true, core.settings.value?.forceSmallMtu)
+        assertEquals(true, editor.settings.value?.forceSmallMtu)
     }
 
     @Test

@@ -67,8 +67,8 @@ class SettingsSyncTest {
         )
         assertEquals(listOf(ManagerCmd.SetUseSystemDns(true)), commands(base.copy(useSystemDns = true)))
         assertEquals(
-            listOf(ManagerCmd.SetFeatureFlag(FeatureFlag.QUIC_FRAME_PADDING, true)),
-            commands(base.copy(padding = true)),
+            listOf(ManagerCmd.SetFeatureFlag(FeatureFlag.QUIC_FRAME_PADDING, false)),
+            commands(base.copy(padding = false)),
         )
         assertEquals(
             listOf(ManagerCmd.SetFeatureFlag(FeatureFlag.FORCE_SMALL_MTU, true)),

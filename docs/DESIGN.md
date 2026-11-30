@@ -270,7 +270,7 @@ App-level settings are the source of truth. Rust config is reset by login and lo
 Settings(
   exit: ExitSelector = any, relay: RelaySelector = any,
   mode: TunnelMode = quic, udpMtu: Int = 1280,
-  padding: Boolean = false, forceSmallMtu: Boolean = false,
+  padding: Boolean = true, forceSmallMtu: Boolean = false,  // Stealth with padding is the main mode
   dnsBlock: DnsContentBlock = all false,
   customDns: List<String> = [],          // when not empty, Kotlin replaces the tunnel DNS in ffiSetNetworkConfig
   useSystemDns: Boolean = false,         // expert option with a leak warning

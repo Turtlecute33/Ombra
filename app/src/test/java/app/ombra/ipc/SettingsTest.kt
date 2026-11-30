@@ -126,4 +126,10 @@ class SettingsTest {
         )
         assertEquals(TunnelArgs(), Settings().tunnelArgs())
     }
+
+    @Test
+    fun defaultIsStealthWithPadding() {
+        assertEquals(TunnelMode.Quic, Settings().mode)
+        assertTrue(Settings().padding)
+    }
 }

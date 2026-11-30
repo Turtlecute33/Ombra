@@ -23,7 +23,8 @@ data class Settings(
     val mode: TunnelMode = TunnelMode.Quic,
     /** Used only in [TunnelMode.WireguardUdp]. */
     val udpMtu: Int = TunnelArgs.UDP_MTU_MIN,
-    val padding: Boolean = false,
+    /** On by default: Stealth (QUIC) with padding is the main mode. A stored file keeps its value. */
+    val padding: Boolean = true,
     val forceSmallMtu: Boolean = false,
     val dnsBlock: DnsContentBlock = DnsContentBlock(),
     /** IP literals. When not empty, they replace the tunnel DNS servers. */

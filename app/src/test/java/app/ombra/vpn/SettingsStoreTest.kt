@@ -24,10 +24,10 @@ class SettingsStoreTest {
         store.update { it }
         assertEquals(false, File(tmp.root, "settings.json").exists())
 
-        store.update { it.copy(padding = true) }
+        store.update { it.copy(lanAccess = true) }
         val file = File(tmp.root, "settings.json")
         file.setLastModified(1_000)
-        store.update { it.copy(padding = true) }
+        store.update { it.copy(lanAccess = true) }
         assertEquals(1_000, file.lastModified())
     }
 
@@ -36,7 +36,7 @@ class SettingsStoreTest {
         val store = SettingsStore(tmp.root)
         // A directory in the place of the temp file makes the write fail.
         File(tmp.root, "settings.json.tmp").mkdir()
-        assertFailsWith<java.io.IOException> { store.update { it.copy(padding = true) } }
+        assertFailsWith<java.io.IOException> { store.update { it.copy(lanAccess = true) } }
         assertEquals(Settings(), store.current)
     }
 }
