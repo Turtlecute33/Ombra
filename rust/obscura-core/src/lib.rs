@@ -32,6 +32,10 @@ pub mod wg_key_store;
 mod backoff_test;
 #[cfg(test)]
 mod kotlin_contract_test;
+// Test-only measurement code: its statistics use float `as` conversions.
+#[cfg(test)]
+#[allow(clippy::as_conversions)]
+mod lab;
 
 #[cfg(target_os = "android")]
 pub mod android;

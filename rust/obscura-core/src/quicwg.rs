@@ -907,6 +907,15 @@ impl QuicWgConn {
         self.client_public_key
     }
 
+    /// The stats of the QUIC connection, for the speed lab (`lab.rs`).
+    #[cfg(test)]
+    pub(crate) fn quic_stats(&self) -> Option<quinn::ConnectionStats> {
+        match &self.wg_sender {
+            WgSender::Quic { conn, .. } => Some(conn.stats()),
+            WgSender::TcpTls { .. } | WgSender::Udp { .. } => None,
+        }
+    }
+
     pub fn transport(&self) -> TransportKind {
         match self.wg_sender {
             WgSender::Quic { .. } => TransportKind::Quic,
@@ -1900,7 +1909,10 @@ mod tests {
         let mut replies = BTreeSet::new();
         while replies.len() < packets.len() {
             let reply = timeout(Duration::from_secs(5), conn.receive()).await.unwrap().unwrap();
-            let request = packets.iter().find(|request| echo_reply(request).as_deref() == Some(&reply[..])).unwrap();
+            let request = packets
+                .iter()
+                .find(|request| echo_reply(request, false).as_deref() == Some(&reply[..]))
+                .unwrap();
             replies.insert(u16::from_be_bytes([request[26], request[27]]));
         }
         replies

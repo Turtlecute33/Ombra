@@ -29,7 +29,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,6 +52,8 @@ pub struct TestRelay {
     tcp_tls_counts: Arc<TcpTlsCounts>,
     /// The next answers of the QUIC exit that the path loses.
     lost_quic_answers: Arc<AtomicUsize>,
+    /// The QUIC exit answers large echo requests without their payload.
+    short_echo_replies: Arc<AtomicBool>,
     _servers: [AbortOnDrop; 3],
 }
 
@@ -96,13 +98,14 @@ impl TestRelay {
         let addr = endpoint.local_addr().unwrap();
         let new_exit = move || Tunn::new(StaticSecret::from(exit_secret_key), client_public_key, None, None, rand::random(), None).unwrap();
         let lost_quic_answers = Arc::new(AtomicUsize::new(0));
-        let lost = lost_quic_answers.clone();
+        let short_echo_replies = Arc::new(AtomicBool::new(false));
+        let (lost, short) = (lost_quic_answers.clone(), short_echo_replies.clone());
         let quic_server = AbortOnDrop::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let (exit, lost) = (new_exit(), lost.clone());
+                let (exit, lost, short) = (new_exit(), lost.clone(), short.clone());
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
-                    tokio::spawn(serve_exit(connection.clone(), exit, lost));
+                    tokio::spawn(serve_exit(connection.clone(), exit, lost, short));
                     let _ = serve_control_stream(&connection).await;
                     connection.closed().await;
                 });
@@ -138,8 +141,15 @@ impl TestRelay {
             exit_public_key,
             tcp_tls_counts,
             lost_quic_answers,
+            short_echo_replies,
             _servers: [quic_server, tcp_tls_server, udp_server],
         }
+    }
+
+    /// The QUIC exit answers echo requests of more than 128 bytes with replies of 28 bytes, as the ACKs of a TCP upload
+    /// (`lab.rs`). Liveness probes and small pings keep their payload.
+    pub fn short_echo_replies(&self) {
+        self.short_echo_replies.store(true, Ordering::Relaxed);
     }
 
     /// The QUIC exit's next `count` answers get lost on the way to the client, as datagrams on a lossy path.
@@ -192,14 +202,14 @@ async fn serve_control_stream(connection: &quinn::Connection) -> io::Result<()> 
 }
 
 /// The exit behind the QUIC server. It drops the first `lost` answers.
-async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>) {
+async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>, short: Arc<AtomicBool>) {
     let mut fragments = WgFragmentBuffer::new(NonZeroU32::new(1000).unwrap(), 1540);
     while let Ok(datagram) = connection.read_datagram().await {
         let wg_message = match fragments.reassemble(datagram) {
             ReassembleResult::NotFragmented(wg_message) | ReassembleResult::Reassembled(wg_message) => wg_message,
             ReassembleResult::UnmatchedFragment { .. } => continue,
         };
-        for answer in exit_answers(&mut exit, &wg_message) {
+        for answer in exit_answers(&mut exit, &wg_message, short.load(Ordering::Relaxed)) {
             if lost.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
                 let _ = connection.send_datagram(answer);
             }
@@ -212,7 +222,7 @@ async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<Ato
 async fn serve_udp_exit(socket: UdpSocket, mut exit: Tunn) {
     let mut buffer = vec![0u8; usize::from(u16::MAX)];
     while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
-        for answer in exit_answers(&mut exit, &buffer[..len]) {
+        for answer in exit_answers(&mut exit, &buffer[..len], false) {
             let _ = socket.send_to(&answer, from).await;
         }
     }
@@ -233,7 +243,7 @@ async fn serve_tcp_tls(stream: tokio_rustls::server::TlsStream<TcpStream>, mut e
                 counts.oks.fetch_add(1, Ordering::Relaxed);
             }
         } else if let Some(RelayOpCode::WireGuard) = RelayOpCode::from_bytes(code) {
-            for answer in exit_answers(&mut exit, &arg) {
+            for answer in exit_answers(&mut exit, &arg, false) {
                 counts.relay_ops.fetch_add(1, Ordering::Relaxed);
                 send_message(
                     &mut write,
@@ -263,7 +273,7 @@ async fn recv_client_message(read: &mut (impl AsyncRead + Unpin)) -> io::Result<
 
 /// The WireGuard messages with which the exit answers `wg_message`: handshake messages and the replies to pings. Other
 /// packets are dropped.
-fn exit_answers(exit: &mut Tunn, wg_message: &[u8]) -> Vec<Bytes> {
+fn exit_answers(exit: &mut Tunn, wg_message: &[u8], short: bool) -> Vec<Bytes> {
     let mut buffer = vec![0u8; usize::from(u16::MAX)];
     // As the timer tick of a real peer: among other things, it resets the handshake rate limit once per second.
     let _ = exit.update_timers(&mut buffer);
@@ -277,7 +287,7 @@ fn exit_answers(exit: &mut Tunn, wg_message: &[u8]) -> Vec<Bytes> {
             }
             TunnResult::WriteToTunnelV4(packet, _) => {
                 let mut reply_buffer = vec![0u8; usize::from(u16::MAX)];
-                if let Some(reply) = echo_reply(packet)
+                if let Some(reply) = echo_reply(packet, short)
                     && let TunnResult::WriteToNetwork(wg_reply) = exit.encapsulate(&reply, &mut reply_buffer)
                 {
                     answers.push(Bytes::copy_from_slice(wg_reply));
@@ -298,8 +308,9 @@ pub fn echo_request(seq: u16, size: usize) -> Vec<u8> {
     packet
 }
 
-/// The answer to an ICMP echo request, or `None` for other packets.
-pub fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
+/// The answer to an ICMP echo request (without the payload of a request of more than 128 bytes when `short`), or `None`
+/// for other packets.
+pub fn echo_reply(request: &[u8], short: bool) -> Option<Vec<u8>> {
     let ip = SlicedPacket::from_ip(request).ok()?;
     let Some(etherparse::NetSlice::Ipv4(ipv4)) = ip.net else { return None };
     let Some(TransportSlice::Icmpv4(icmp)) = ip.transport else { return None };
@@ -310,7 +321,7 @@ pub fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
     let mut reply = Vec::new();
     PacketBuilder::ipv4(header.destination(), header.source(), 64)
         .icmpv4_echo_reply(id, seq)
-        .write(&mut reply, icmp.payload())
+        .write(&mut reply, if short && request.len() > 128 { &[] } else { icmp.payload() })
         .ok()?;
     Some(reply)
 }
