@@ -461,8 +461,9 @@ Android side:
   The Android and Linux syscall paths (`recvmmsg`, `sendmmsg`, the TUN) compile only for the device
   target: `cargo ndk -t arm64-v8a -P 35 clippy --lib --frozen` checks them, no test runs them.
 - Speed lab (`rust/obscura-core/src/lab.rs`, ignored by a normal `cargo test`): the Stealth client code,
-  the test relay and a link emulator (rate, delay, drop-tail buffer, a change during a run for a
-  handover) in one process on the host, with Reno flows over ICMP echo as the apps. The same link
+  the test relay and a link emulator (rate, delay, drop-tail buffer, loss, jitter, a size limit, a
+  change during a run for a handover or an outage) in one process on the host, with Reno flows over
+  ICMP echo (uploads or downloads) as the apps. Method and findings: `docs/research/speed-lab.md`. The same link
   for each run, so congestion control changes compare without network noise:
   `cargo test --release --locked --offline --lib lab:: -- --ignored --nocapture --test-threads=1`.
   It does not measure the phone's CPU or radio, or a real relay: a phone A/B checks the result.

@@ -1917,10 +1917,7 @@ mod tests {
         let mut replies = BTreeSet::new();
         while replies.len() < packets.len() {
             let reply = timeout(Duration::from_secs(5), conn.receive()).await.unwrap().unwrap();
-            let request = packets
-                .iter()
-                .find(|request| echo_reply(request, false).as_deref() == Some(&reply[..]))
-                .unwrap();
+            let request = packets.iter().find(|request| echo_reply(request).as_deref() == Some(&reply[..])).unwrap();
             replies.insert(u16::from_be_bytes([request[26], request[27]]));
         }
         replies

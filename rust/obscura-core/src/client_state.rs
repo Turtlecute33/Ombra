@@ -1534,7 +1534,7 @@ mod tests {
         let request = echo_request(1, 1400);
         QuicWgConnPacketSender::new(Some(&conn)).send(std::iter::once(request.as_slice()));
         let reply = timeout(Duration::from_secs(5), conn.receive()).await.unwrap().unwrap();
-        assert_eq!(Some(&reply[..]), echo_reply(&request, false).as_deref());
+        assert_eq!(Some(&reply[..]), echo_reply(&request).as_deref());
         assert!(api.deleted_tunnel_ids().is_empty(), "the live tunnel was deleted");
 
         drop(conn);
