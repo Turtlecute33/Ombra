@@ -135,15 +135,23 @@ class ConnectStateTest {
     }
 
     @Test
-    fun rotationGoesThroughAllServersOfTheCountry() {
+    fun rotationGoesThroughAllServersOfTheCityAndStaysInIt() {
         fun exit(id: String, country: String, city: String) = OneExit(id = id, countryCode = country, cityCode = city, cityName = city)
-        val exits = listOf(exit("se-sto-002", "se", "sto"), exit("no-osl-001", "no", "osl"), exit("se-got-001", "se", "got"), stockholm)
-        assertEquals("se-sto-002", nextExitInCountry("se-sto-001", exits))
-        assertEquals("se-got-001", nextExitInCountry("se-sto-002", exits))
-        assertEquals("se-sto-001", nextExitInCountry("se-got-001", exits))
-        assertNull(nextExitInCountry("no-osl-001", exits), "the only server of its country")
-        assertNull(nextExitInCountry("gone", exits))
-        assertNull(nextExitInCountry("se-sto-001", emptyList()))
+        val exits = listOf(
+            exit("se-sto-003", "se", "sto"),
+            exit("se-got-001", "se", "got"),
+            exit("se-sto-002", "se", "sto"),
+            // The same city code in another country is another city.
+            exit("xx-sto-001", "xx", "sto"),
+            stockholm,
+        )
+        assertEquals("se-sto-002", nextExitInCity("se-sto-001", exits))
+        assertEquals("se-sto-003", nextExitInCity("se-sto-002", exits))
+        assertEquals("se-sto-001", nextExitInCity("se-sto-003", exits))
+        assertNull(nextExitInCity("se-got-001", exits), "the only server of its city, with others in the country")
+        assertNull(nextExitInCity("xx-sto-001", exits))
+        assertNull(nextExitInCity("gone", exits))
+        assertNull(nextExitInCity("se-sto-001", emptyList()))
     }
 
     @Test

@@ -64,7 +64,7 @@ data class Hop(val countryCode: String? = null, val city: String? = null, val de
 /**
  * The path of the traffic: this device, entry relay, exit, internet. Entry and exit open the
  * location picker. The rail turns green while protected. [onRotateExit] changes the exit to another
- * server of the same country; null when there is no other server.
+ * server of the same city; null when there is no other server.
  */
 @Composable
 fun RouteCard(

@@ -29,7 +29,7 @@ Android 16 or newer (API 36), arm64.
 **Control**
 
 - Choose the entry relay and the exit: country, city, server or "Fastest". Pin favourites.
-- One tap changes the exit to another server in the same country, for example when a service blocks
+- One tap changes the exit to another server in the same city, for example when a service blocks
   the address of the exit.
 - Three protocols: Stealth (WireGuard in QUIC, with packet padding by default), Speed (WireGuard over
   UDP), TCP/TLS.

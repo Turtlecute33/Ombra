@@ -44,6 +44,7 @@ import app.ombra.data.StartProblem
 import app.ombra.data.TunnelControl
 import app.ombra.data.UiPrefs
 import app.ombra.ui.appDetailsIntent
+import app.ombra.ui.components.ConfirmDialog
 import app.ombra.ui.components.ConnectControl
 import app.ombra.ui.components.ConnectionDetailsSheet
 import app.ombra.ui.components.ControlLook
@@ -80,6 +81,7 @@ fun ConnectScreen(
     val system by core.system.collectAsStateWithLifecycle()
     val batteryHintDismissed by prefs.batteryHintDismissed.collectAsStateWithLifecycle()
     var showDetails by rememberSaveable(state.details != null) { mutableStateOf(false) }
+    var explainRotate by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
     LaunchedEffect(startProblem) { if (startProblem != null) vm.onStartFailed() }
@@ -163,7 +165,12 @@ fun ConnectScreen(
                             protected = state.phase == ConnectPhase.Connected,
                             onEntryClick = onChooseEntry,
                             onExitClick = onChooseExit,
-                            onRotateExit = if (state.rotateExitTo != null) vm::rotateExit else null,
+                            // The first tap explains the button; the change then needs a second yes.
+                            onRotateExit = if (state.rotateExitTo == null) {
+                                null
+                            } else {
+                                { if (prefs.rotateExitExplained) vm.rotateExit() else explainRotate = true }
+                            },
                         )
                     }
                     // Outside spacedBy: the gap is inside the animated content, so it grows with the card.
@@ -184,6 +191,19 @@ fun ConnectScreen(
 
     val details = state.details
     if (showDetails && details != null) ConnectionDetailsSheet(details, onDismiss = { showDetails = false })
+    if (explainRotate) {
+        ConfirmDialog(
+            title = stringResource(R.string.rotate_explain_title),
+            text = stringResource(R.string.rotate_explain_text),
+            confirmLabel = stringResource(R.string.rotate_explain_confirm),
+            onConfirm = {
+                explainRotate = false
+                prefs.rotateExitExplained = true
+                vm.rotateExit()
+            },
+            onDismiss = { explainRotate = false },
+        )
+    }
 }
 
 @Composable

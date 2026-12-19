@@ -39,6 +39,11 @@ class UiPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFICATIONS_ASKED, false)
         set(value) = prefs.edit { putBoolean(KEY_NOTIFICATIONS_ASKED, value) }
 
+    /** The rotate button of the exit explains itself once, at its first use. */
+    var rotateExitExplained: Boolean
+        get() = prefs.getBoolean(KEY_ROTATE_EXIT_EXPLAINED, false)
+        set(value) = prefs.edit { putBoolean(KEY_ROTATE_EXIT_EXPLAINED, value) }
+
     fun setTheme(mode: ThemeMode) {
         themeState.value = mode
         prefs.edit { putString(KEY_THEME, mode.name) }
@@ -66,5 +71,6 @@ class UiPrefs(context: Context) {
         const val KEY_SECURE_ALL = "secureAllScreens"
         const val KEY_NOTIFICATIONS_ASKED = "notificationsAsked"
         const val KEY_BATTERY_HINT_DISMISSED = "batteryHintDismissed"
+        const val KEY_ROTATE_EXIT_EXPLAINED = "rotateExitExplained"
     }
 }

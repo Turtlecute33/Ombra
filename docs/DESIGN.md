@@ -315,9 +315,10 @@ Screens (bottom navigation with 3 destinations: Connect, Locations, Settings):
 2. **Connect**: one large connect control with shape morph and state colour (idle / connecting /
    connected / error). State text ("Not protected", "Connecting", "Protected"). Route card that shows
    the path: This device -> Entry relay (city, flag) -> Exit (city, flag, provider) -> Internet. Tap
-   entry or exit to choose. A rotate button on the exit row makes the next server of the same country
-   (by city, then id) the exit choice; it shows when the exit is one known server (in use or chosen)
-   and its country has another one. The choice is stored, so the exit stays after a reconnect.
+   entry or exit to choose. A rotate button on the exit row makes the next server of the same city
+   (by id) the exit choice; it shows when the exit is one known server (in use or chosen) and its
+   city has another one. It does not change the city. The choice is stored, so the exit stays after
+   a reconnect. The first tap shows a dialog that explains the button (once, `UiPrefs`).
    Live row: download and upload rate, latency, protocol, session time.
    Transient errors (`other` during retries, `noInternet` during a reconnect) show only if they last
    more than about 5 s. Clear actionable text for every `connectError`.

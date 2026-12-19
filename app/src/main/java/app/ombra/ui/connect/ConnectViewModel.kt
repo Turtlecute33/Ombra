@@ -88,7 +88,7 @@ class ConnectViewModel(
     }
 
     /**
-     * Makes the next server of the same country the exit choice (see [nextExitInCountry]). While connected, the core
+     * Makes the next server of the same city the exit choice (see [nextExitInCity]). While connected, the core
      * then reconnects to it, and it stays the exit after a reconnect.
      */
     fun rotateExit() {
