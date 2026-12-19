@@ -215,13 +215,12 @@ rustls-pki-types 1.12.0 — MIT OR Apache-2.0 — https://github.com/rustls/pki-
 rustls-platform-verifier 0.7.1 — MIT OR Apache-2.0 — https://github.com/rustls/rustls-platform-verifier
 rustls-platform-verifier-android 0.2.0 — MIT OR Apache-2.0 — https://github.com/rustls/rustls-platform-verifier
 rustls-webpki 0.103.16 — ISC — https://github.com/rustls/webpki
-ryu 1.0.16 — Apache-2.0 OR BSL-1.0 — https://github.com/dtolnay/ryu
 
 scopeguard 1.2.0 — MIT OR Apache-2.0 — https://github.com/bluss/scopeguard
 semver 1.0.27 — MIT OR Apache-2.0 — https://github.com/dtolnay/semver
 serde 1.0.228 — MIT OR Apache-2.0 — https://github.com/serde-rs/serde
 serde_core 1.0.228 — MIT OR Apache-2.0 — https://github.com/serde-rs/serde
-serde_json 1.0.140 — MIT OR Apache-2.0 — https://github.com/serde-rs/json
+serde_json 1.0.157 — MIT OR Apache-2.0 — https://github.com/serde-rs/json
 serde_with 3.12.0 — MIT OR Apache-2.0 — https://github.com/jonasbb/serde_with/
 sharded-slab 0.1.7 — MIT — https://github.com/hawkw/sharded-slab
 signal-hook-registry 1.4.1 — Apache-2.0/MIT — https://github.com/vorner/signal-hook
@@ -294,3 +293,4 @@ zerovec 0.11.2 — Unicode-3.0 — https://github.com/unicode-org/icu4x
 zip 7.2.0 — MIT — https://github.com/zip-rs/zip2.git
 zlib-rs 0.5.5 — Zlib — https://github.com/trifectatechfoundation/zlib-rs
 zopfli 0.8.3 — Apache-2.0 — https://github.com/zopfli-rs/zopfli
+zmij 1.0.23 — MIT — https://github.com/dtolnay/zmij
