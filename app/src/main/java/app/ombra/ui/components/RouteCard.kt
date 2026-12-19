@@ -1,6 +1,7 @@
 package app.ombra.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,18 +19,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
@@ -55,7 +63,8 @@ data class Hop(val countryCode: String? = null, val city: String? = null, val de
 
 /**
  * The path of the traffic: this device, entry relay, exit, internet. Entry and exit open the
- * location picker. The rail turns green while protected.
+ * location picker. The rail turns green while protected. [onRotateExit] changes the exit to another
+ * server of the same country; null when there is no other server.
  */
 @Composable
 fun RouteCard(
@@ -64,6 +73,7 @@ fun RouteCard(
     protected: Boolean,
     onEntryClick: () -> Unit,
     onExitClick: () -> Unit,
+    onRotateExit: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val rail by animateColorAsState(
@@ -92,6 +102,7 @@ fun RouteCard(
                 rail = rail,
                 clickLabel = stringResource(R.string.route_choose_exit),
                 onClick = onExitClick,
+                onRotate = onRotateExit,
             )
             EndStop(Icons.Globe, stringResource(R.string.route_internet), rail, top = true)
         }
@@ -122,7 +133,15 @@ private fun EndStop(icon: ImageVector, label: String, rail: Color, top: Boolean)
 }
 
 @Composable
-private fun HopStop(label: String, hint: String, hop: Hop, rail: Color, clickLabel: String, onClick: () -> Unit) {
+private fun HopStop(
+    label: String,
+    hint: String,
+    hop: Hop,
+    rail: Color,
+    clickLabel: String,
+    onClick: () -> Unit,
+    onRotate: (() -> Unit)? = null,
+) {
     val title = hopTitle(hop)
     val subtitle = hopSubtitle(hop)
     Row(
@@ -156,11 +175,34 @@ private fun HopStop(label: String, hint: String, hop: Hop, rail: Color, clickLab
                 )
             }
         }
+        if (onRotate != null) RotateButton(onRotate)
         Icon(
             Icons.ChevronRight,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = Spacing.l),
+        )
+    }
+}
+
+/** One full turn of the icon for each tap, so the tap shows before the core answers. */
+@Composable
+private fun RotateButton(onClick: () -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    var taps by remember { mutableIntStateOf(0) }
+    val turn by animateFloatAsState(taps * 360f, MaterialTheme.motionScheme.defaultSpatialSpec(), label = "rotate")
+    IconButton(
+        onClick = {
+            taps++
+            haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+            onClick()
+        },
+    ) {
+        Icon(
+            Icons.Refresh,
+            contentDescription = stringResource(R.string.route_rotate_exit),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.rotate(turn),
         )
     }
 }

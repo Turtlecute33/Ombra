@@ -49,6 +49,7 @@
     <string name="route_exit_hint">sees your traffic</string>
     <string name="route_choose_entry">Choose entry relay</string>
     <string name="route_choose_exit">Choose exit</string>
+    <string name="route_rotate_exit">Use another server in this country</string>
     <string name="route_fastest">Fastest</string>
     <string name="route_fastest_hint">Chosen when you connect</string>
     <string name="route_any_city">Any city</string>

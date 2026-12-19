@@ -49,6 +49,8 @@ data class ConnectUiState(
     val accountInactive: Boolean = false,
     /** Only while connected. */
     val details: ConnectionDetails? = null,
+    /** The server that the rotate button changes to (see [nextExitInCountry]); null when there is none. */
+    val rotateExitTo: String? = null,
 )
 
 /** The facts of a live tunnel, for the details sheet. Keys and addresses show in a mono font. */
@@ -92,7 +94,21 @@ fun connectUiState(
         exitGone = exits.isNotEmpty() && exits.none(target.exit::matches),
         accountInactive = status?.account?.accountInfo?.active == false,
         details = (vpn as? VpnStatus.Connected)?.let(::connectionDetails),
+        // The server in use, else the chosen one. A choice of a country or city alone names no server to leave.
+        rotateExitTo = ((vpn as? VpnStatus.Connected)?.exit?.id ?: (target.exit as? ExitSelector.Exit)?.id)
+            ?.let { nextExitInCountry(it, exits) },
     )
+}
+
+/**
+ * The server after [currentId] among the servers of its country, by city and then by id; after the last one comes the
+ * first. So repeated calls go through all servers of the country before one comes again. Null when [currentId] is not
+ * in [exits] or is the only server of its country.
+ */
+fun nextExitInCountry(currentId: String, exits: List<OneExit>): String? {
+    val country = exits.firstOrNull { it.id == currentId }?.countryCode ?: return null
+    val ids = exits.filter { it.countryCode == country }.sortedWith(compareBy({ it.cityCode }, { it.id })).map { it.id }.distinct()
+    return ids[(ids.indexOf(currentId) + 1) % ids.size].takeIf { it != currentId }
 }
 
 fun connectionDetails(vpn: VpnStatus.Connected) = ConnectionDetails(

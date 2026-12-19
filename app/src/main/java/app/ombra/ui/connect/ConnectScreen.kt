@@ -163,6 +163,7 @@ fun ConnectScreen(
                             protected = state.phase == ConnectPhase.Connected,
                             onEntryClick = onChooseEntry,
                             onExitClick = onChooseExit,
+                            onRotateExit = if (state.rotateExitTo != null) vm::rotateExit else null,
                         )
                     }
                     // Outside spacedBy: the gap is inside the animated content, so it grows with the card.

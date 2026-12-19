@@ -84,6 +84,19 @@ class ConnectViewModel(
             ErrorFix.UseFastestExit -> { s -> s.copy(exit = ExitSelector.Any) }
             ErrorFix.OpenAccount -> return
         }
+        store(change)
+    }
+
+    /**
+     * Makes the next server of the same country the exit choice (see [nextExitInCountry]). While connected, the core
+     * then reconnects to it, and it stays the exit after a reconnect.
+     */
+    fun rotateExit() {
+        val id = state.value.rotateExitTo ?: return
+        store { it.copy(exit = ExitSelector.Exit(id)) }
+    }
+
+    private fun store(change: (Settings) -> Settings) {
         viewModelScope.launch {
             try {
                 editor.update(change)

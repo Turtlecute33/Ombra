@@ -2,6 +2,7 @@ package app.ombra.ui.connect
 
 import app.ombra.core.model.ConnectErrorCode
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.OneExit
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TransportKind
 import app.ombra.core.model.TunnelArgs
@@ -131,6 +132,33 @@ class ConnectStateTest {
         // No list yet: nothing is known about the choice.
         val noList = connectUiState(status(VpnStatus.Disconnected), Settings(exit = ExitSelector.Exit("se-sto-002")), emptyList(), emptyList(), null, null)
         assertFalse(noList.exitGone)
+    }
+
+    @Test
+    fun rotationGoesThroughAllServersOfTheCountry() {
+        fun exit(id: String, country: String, city: String) = OneExit(id = id, countryCode = country, cityCode = city, cityName = city)
+        val exits = listOf(exit("se-sto-002", "se", "sto"), exit("no-osl-001", "no", "osl"), exit("se-got-001", "se", "got"), stockholm)
+        assertEquals("se-sto-002", nextExitInCountry("se-sto-001", exits))
+        assertEquals("se-got-001", nextExitInCountry("se-sto-002", exits))
+        assertEquals("se-sto-001", nextExitInCountry("se-got-001", exits))
+        assertNull(nextExitInCountry("no-osl-001", exits), "the only server of its country")
+        assertNull(nextExitInCountry("gone", exits))
+        assertNull(nextExitInCountry("se-sto-001", emptyList()))
+    }
+
+    @Test
+    fun rotationStartsFromTheServerInUseOrTheChosenOne() {
+        val second = stockholm.copy(id = "se-sto-002")
+        fun state(vpn: VpnStatus, settings: Settings = Settings()) =
+            connectUiState(status(vpn), settings, listOf(stockholm, second), listOf(amsterdam), null, null)
+        assertEquals("se-sto-002", state(connected()).rotateExitTo)
+        // The server in use counts, not the choice that the core does not use yet.
+        assertEquals("se-sto-002", state(connected(), Settings(exit = ExitSelector.Exit("se-sto-002"))).rotateExitTo)
+        assertEquals("se-sto-001", state(VpnStatus.Disconnected, Settings(exit = ExitSelector.Exit("se-sto-002"))).rotateExitTo)
+        assertEquals("se-sto-001", state(connecting(args = TunnelArgs(exit = ExitSelector.Exit("se-sto-002")))).rotateExitTo)
+        // A country or "Fastest" names no server while the tunnel is down.
+        assertNull(state(VpnStatus.Disconnected, Settings(exit = ExitSelector.Country("se"))).rotateExitTo)
+        assertNull(state(connecting()).rotateExitTo)
     }
 
     @Test

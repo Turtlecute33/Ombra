@@ -1,6 +1,9 @@
 package app.ombra.ui.connect
 
+import app.ombra.core.model.CachedValue
 import app.ombra.core.model.ConnectErrorCode
+import app.ombra.core.model.ExitList
+import app.ombra.core.model.ExitSelector
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TrafficStats
 import app.ombra.core.model.TunnelMode
@@ -125,6 +128,30 @@ class ConnectViewModelTest {
         vm.apply(ErrorFix.UseFastestRelay)
         runCurrent()
         assertEquals(RelaySelector.Any, core.settings.value?.relay)
+    }
+
+    @Test
+    fun rotateStoresTheNextServerOfTheCountry() = runTest(dispatcher) {
+        core.exits.value = CachedValue("v", 0, ExitList(listOf(stockholm, stockholm.copy(id = "se-sto-002"))))
+        core.settings.value = Settings(exit = ExitSelector.Country("se"))
+        core.status.value = status(connected())
+        val vm = viewModel()
+        runCurrent()
+        vm.rotateExit()
+        runCurrent()
+        assertEquals(ExitSelector.Exit("se-sto-002"), core.settings.value?.exit)
+    }
+
+    @Test
+    fun rotateDoesNothingWithoutAnotherServer() = runTest(dispatcher) {
+        core.exits.value = CachedValue("v", 0, ExitList(listOf(stockholm)))
+        core.settings.value = Settings(exit = ExitSelector.Country("se"))
+        core.status.value = status(connected())
+        val vm = viewModel()
+        runCurrent()
+        vm.rotateExit()
+        runCurrent()
+        assertEquals(ExitSelector.Country("se"), core.settings.value?.exit)
     }
 
     @Test
