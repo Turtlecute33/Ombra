@@ -70,6 +70,7 @@ Code facts:
 - "Auto-connect at launch" (`autoConnectStartup`, en.json:58-59): "If you last chose "Quick Connect", Obscura will "Quick Connect" at next launch. If you last chose a specific location, Obscura will connect to that location at next launch."
 - Pinned location shape (`obscura-ui/src/common/appContext.ts:157-163`): `{ country_code: string, city_code: string, pinned_at: number /* seconds since UNIX epoch */ }`.
 - Location counts on obscura.com (FAQ + KB, verbatim lists, counted by me): **41 exit cities in 28 countries** (NA 11, LatAm 4, Europe 19, Asia 4, Africa 1, Oceania 2). Pricing page claims "Connections to 33+ countries" (mismatch; the live API exit list is authoritative). Exits are Mullvad servers, mostly DataPacket-hosted (Carl, Privacy Guides #35; App Store dev reply "We currently use DataPacket as our hosting provider"). Users asked for "owned" Mullvad servers (PG #141): not offered.
+  - Update 2026-12-02 (obscura.com blog "More Exit Locations"): **83 exit cities in 48 countries**. New countries: AT, BE, BG, HR, EE, GR, HU, IE, PT, RO, RS, SK, ID, IL, MY, PH, TH, AR, PE, NG. The exits come in the live API exit list: no client change (the `OneExit` type in `obscuravpn-api` did not change). VERIFY on the phone: Locations > Exit > "Load the list".
 
 ### 1.4 Entry relay choice [V + I]
 
