@@ -45,6 +45,8 @@ data class ConnectUiState(
     val relayChosen: Boolean = false,
     /** The chosen exit is not in the exit list: Rust then finds no exit and reports `other`. */
     val exitGone: Boolean = false,
+    /** The chosen exit is one server: Rust then has no other server to try. */
+    val exitServerChosen: Boolean = false,
     /** Account info says the account has no time left. */
     val accountInactive: Boolean = false,
     /** Only while connected. */
@@ -92,6 +94,7 @@ fun connectUiState(
         error = error,
         relayChosen = target.relay != RelaySelector.Any,
         exitGone = exits.isNotEmpty() && exits.none(target.exit::matches),
+        exitServerChosen = target.exit is ExitSelector.Exit,
         accountInactive = status?.account?.accountInfo?.active == false,
         details = (vpn as? VpnStatus.Connected)?.let(::connectionDetails),
         // The server in use, else the chosen one. A choice of a country or city alone names no server to leave.

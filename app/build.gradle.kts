@@ -46,8 +46,8 @@ android {
         applicationId = "app.ombra"
         minSdk = 36
         targetSdk = 37
-        versionCode = 23
-        versionName = "0.2.21"
+        versionCode = 24
+        versionName = "0.2.22"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"
@@ -159,6 +159,9 @@ val buildRustCore = tasks.register<Exec>("buildRustCore") {
             include("src/**", "build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
         },
     ).withPropertyName("rustSources").withPathSensitivity(PathSensitivity.RELATIVE)
+    // The patched copy of quinn-proto that the core builds against (rust/UPSTREAM.md).
+    inputs.files(fileTree(root.dir("rust/quinn-proto")) { include("src/**", "Cargo.toml") })
+        .withPropertyName("quinnProtoSources").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.files(script).withPropertyName("buildScript").withPathSensitivity(PathSensitivity.RELATIVE)
     // The script reads it: without this, a release build keeps the library of an earlier dev-fast build.
     inputs.property("rustProfile", providers.environmentVariable("OMBRA_RUST_PROFILE").orElse("release"))

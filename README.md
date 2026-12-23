@@ -42,7 +42,7 @@ Android 16 or newer (API 36), arm64.
   no network calls; the Rust core makes all of them (see [Network](#network)).
 - The WireGuard secret key is encrypted with an Android Keystore key (StrongBox when available) and
   never written to the config file. The config file, with the account number and the login token, is
-  encrypted too.
+  encrypted too (it stays plain text only when the Android Keystore cannot store a key).
 - A new WireGuard key every 30 days, every day or at each connect. The exit server can link your
   sessions only while it sees the same key.
 - No log files and almost nothing in logcat unless you turn on Diagnostics.
@@ -121,7 +121,8 @@ builds are signed with the key that `scripts/make-release-key.sh` makes; without
 about 9.1 MB of it (with LTO).
 
 Before each release tag, run `scripts/audit-rust.zsh`. It checks the Rust crates of the Android build
-against the RustSec advisory database (needs `cargo-deny`).
+against the RustSec advisory database (needs `cargo-deny`). It does not check `rust/quinn-proto`, a copy
+of quinn-proto with three patches (`rust/UPSTREAM.md`): read the RustSec list for that crate.
 
 ## Licence
 

@@ -69,7 +69,9 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         val action = intent?.action
-        if (ServicePolicy.needsForeground(action) && !inForeground) inForeground = enterForeground()
+        // Also when already in the foreground: Android expects the call after each startForegroundService(), and with
+        // battery use "Restricted" it ignores a call from the background without an exception.
+        if (ServicePolicy.needsForeground(action)) inForeground = enterForeground()
         if (CoreHost.isReady && !startOrder.isLocked) {
             networkMonitor.start()
             return handleStart(action, startId)
@@ -157,7 +159,7 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
     } catch (e: RuntimeException) {
         // SecurityException without consent, ForegroundServiceStartNotAllowedException from the background.
         Log.e(TAG, "cannot enter the foreground: ${e.javaClass.name}")
-        false
+        ServicePolicy.staysInForeground(e, inForeground)
     }
 
     private fun leaveForeground() {

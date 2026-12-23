@@ -30,7 +30,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -50,6 +53,7 @@ import app.ombra.data.CoreSource
 import app.ombra.data.InstalledApps
 import app.ombra.data.SettingsEditor
 import app.ombra.ipc.SplitMode
+import app.ombra.ui.components.ConfirmDialog
 import app.ombra.ui.components.GroupItem
 import app.ombra.ui.components.GroupPosition
 import app.ombra.ui.components.Icons
@@ -84,6 +88,7 @@ fun SplitTunnelScreen(core: CoreSource, editor: SettingsEditor, onBack: () -> Un
     val rows by picker.rows.collectAsStateWithLifecycle()
     val reducedMotion = OmbraTheme.reducedMotion
     val settings = state.settings
+    var confirmInclude by rememberSaveable { mutableStateOf(false) }
     RequestErrorMessage(vm.errorCode, vm::errorShown)
 
     SubScreen(title = stringResource(R.string.settings_split), onBack = onBack) { padding ->
@@ -103,7 +108,9 @@ fun SplitTunnelScreen(core: CoreSource, editor: SettingsEditor, onBack: () -> Un
                             title = stringResource(title),
                             supporting = stringResource(detail),
                             selected = settings.splitMode == mode,
-                            onClick = { vm.update { it.copy(splitMode = mode) } },
+                            onClick = {
+                                if (settings.splitModeNeedsConfirm(mode)) confirmInclude = true else vm.update { it.copy(splitMode = mode) }
+                            },
                         )
                     }
                 }
@@ -161,6 +168,23 @@ fun SplitTunnelScreen(core: CoreSource, editor: SettingsEditor, onBack: () -> Un
                 }
             }
         }
+    }
+
+    if (confirmInclude) {
+        val count = settings.splitApps.size
+        // With "Block connections without VPN", Android gives these apps no network, so they show no address.
+        val effect = if (state.system.lockdown == true) R.string.split_lockdown else R.string.split_include_confirm_ip
+        ConfirmDialog(
+            title = stringResource(R.string.split_include_confirm_title),
+            text = pluralStringResource(R.plurals.split_include_confirm, count, count) + " " + stringResource(effect),
+            confirmLabel = stringResource(R.string.split_include_confirm_action),
+            onConfirm = {
+                confirmInclude = false
+                vm.update { it.copy(splitMode = SplitMode.Include) }
+            },
+            onDismiss = { confirmInclude = false },
+            destructive = true,
+        )
     }
 }
 

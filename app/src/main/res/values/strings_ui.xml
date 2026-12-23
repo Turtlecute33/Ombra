@@ -106,6 +106,7 @@
     <string name="error_not_logged_in">You are logged out. Log in to connect.</string>
     <string name="error_udp_handshake">UDP seems blocked on this network. Switch to Stealth?</string>
     <string name="error_exit_gone">The exit location that you chose is not in the server list now. Choose a different location.</string>
+    <string name="error_exit_server_chosen">The connection failed. The exit server that you chose may be down. Ombra tries again. If this goes on, use a different exit.</string>
     <string name="error_other">The connection failed. Ombra tries again. If this goes on, send a debug bundle from Settings.</string>
     <string name="fix_switch_to_stealth">Switch to Stealth</string>
     <string name="fix_use_tcp_tls">Use TCP/TLS</string>

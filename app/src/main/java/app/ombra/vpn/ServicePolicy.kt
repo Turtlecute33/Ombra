@@ -29,6 +29,12 @@ object ServicePolicy {
     fun needsForeground(action: String?): Boolean = action != OmbraVpnService.ACTION_DISCONNECT
 
     /**
+     * After startForeground failed with [error]: a refused repeat call does not end the foreground state of a running
+     * tunnel. A SecurityException does, because the VPN consent is gone.
+     */
+    fun staysInForeground(error: RuntimeException, inForeground: Boolean): Boolean = inForeground && error !is SecurityException
+
+    /**
      * [inForeground] is false when startForeground failed, which for a VPN app means the consent
      * is missing (VPN apps with consent may start it from the background).
      */

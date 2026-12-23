@@ -349,6 +349,23 @@ class CoreControllerTest {
     }
 
     @Test
+    fun aNewAccountThatRustCannotSaveKeepsItsNumberAndTheNewAccountFlow() = runTest {
+        // Rust logged in in memory; only the config save failed.
+        core.failures[ManagerCmd.Login::class] = ManagerCmdErrorCode.ConfigSaveError.wire
+
+        val created = controller().createAccount(referral = false)
+
+        // No SetInNewAccountFlow(false): the UI shows the number until the user saved it.
+        assertEquals(
+            listOf(ManagerCmd.SetInNewAccountFlow(true), ManagerCmd.Login(created, validate = true)) + allSettingsCommands(),
+            core.sent,
+        )
+        // The account info and the lists come as after each login.
+        runCurrent()
+        assertEquals(1, core.count(ManagerCmd.ApiGetAccountInfo::class))
+    }
+
+    @Test
     fun createAccountWithReferralSendsTheCodeAfterTheLogin() = runTest {
         val created = controller().createAccount(referral = true)
         runCurrent()
@@ -474,6 +491,28 @@ class CoreControllerTest {
         core.setStatus(expired)
         runCurrent()
         assertEquals(3, core.count(ManagerCmd.ApiGetAccountInfo::class))
+    }
+
+    @Test
+    fun aFailedAccountRefreshDoesNotStartTheGap() = runTest {
+        // A boot without a network, with an account that expired meanwhile.
+        core.failures[ManagerCmd.ApiGetAccountInfo::class] = ManagerCmdErrorCode.ApiUnreachable.wire
+        core.setStatus(accountId = number)
+        controller().start()
+        runCurrent()
+        assertEquals(1, core.count(ManagerCmd.ApiGetAccountInfo::class))
+
+        core.failures.clear()
+        val expired = VpnStatus.Connecting(TunnelArgs(), connectError = ConnectErrorCode.AccountExpired)
+        advanceTimeBy(20.seconds)
+        core.setStatus(expired)
+        runCurrent()
+        assertEquals(2, core.count(ManagerCmd.ApiGetAccountInfo::class))
+
+        advanceTimeBy(20.seconds)
+        core.setStatus(expired.copy(reconnecting = true))
+        runCurrent()
+        assertEquals(2, core.count(ManagerCmd.ApiGetAccountInfo::class), "the second call worked, so the gap counts")
     }
 
     @Test

@@ -142,6 +142,8 @@ class CoreController(
      * flow stays on until [endNewAccountFlow], so the UI can show the number until it is saved.
      * With [referral], the account also gets [REFERRAL_CODE] in the background: a failure (for
      * example a code that the API does not know) only goes to the log (DESIGN §10).
+     * Also returns the number when Rust is logged in but could not save that: the user must write it
+     * down, because it is lost when this process ends.
      */
     suspend fun createAccount(referral: Boolean): String {
         val number = AccountNumber.generate()
@@ -149,8 +151,12 @@ class CoreController(
         try {
             signIn(number)
         } catch (e: ErrorCodeException) {
-            quietly("new-account flow reset") { endNewAccountFlow() }
-            throw e
+            if (e.errorCode != ManagerCmdErrorCode.ConfigSaveError.wire) {
+                quietly("new-account flow reset") { endNewAccountFlow() }
+                throw e
+            }
+            // signIn left with the error before its refresh.
+            refreshAfterLogin()
         }
         if (referral) scope.launch { quietly("referral") { core.call(CoreCommands.apiUseReferralCode(REFERRAL_CODE)) } }
         return number
@@ -186,8 +192,15 @@ class CoreController(
 
     /** The new account info reaches the UI in Status.account. */
     suspend fun refreshAccount() {
+        val before = lastAccountRefresh
         lastAccountRefresh = timeSource.markNow()
-        core.call(CoreCommands.apiGetAccountInfo())
+        try {
+            core.call(CoreCommands.apiGetAccountInfo())
+        } catch (e: ErrorCodeException) {
+            // A failed call is no refresh: the next status that needs one must not wait for the gap.
+            lastAccountRefresh = before
+            throw e
+        }
     }
 
     /** Both lists at once, so the request fits in one API timeout. New lists arrive through the long-polls. */
@@ -222,6 +235,10 @@ class CoreController(
                 }
             }
         }
+        refreshAfterLogin()
+    }
+
+    private fun refreshAfterLogin() {
         scope.launch {
             quietly("account refresh") { refreshAccount() }
             quietly("list refresh") { refreshLists() }

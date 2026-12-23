@@ -29,7 +29,7 @@ fun requestErrorText(code: String): Int = when (code) {
     }
 }
 
-/** Text for a connect error; `noRelay` depends on whether the user chose the entry relay. */
+/** Text for a connect error; `noRelay` and `other` depend on the relay and the exit that the user chose. */
 @StringRes
 fun connectErrorText(error: ConnectErrorCode, state: ConnectUiState): Int = when (error) {
     ConnectErrorCode.AccountExpired -> R.string.error_account_expired
@@ -47,7 +47,11 @@ fun connectErrorText(error: ConnectErrorCode, state: ConnectUiState): Int = when
     ConnectErrorCode.NoSlotsLeft -> R.string.error_no_slots
     ConnectErrorCode.NotLoggedIn -> R.string.error_not_logged_in
     ConnectErrorCode.UdpHandshakeFailed -> R.string.error_udp_handshake
-    ConnectErrorCode.Other -> if (state.exitGone) R.string.error_exit_gone else R.string.error_other
+    ConnectErrorCode.Other -> when {
+        state.exitGone -> R.string.error_exit_gone
+        state.exitServerChosen -> R.string.error_exit_server_chosen
+        else -> R.string.error_other
+    }
     ConnectErrorCode.Unknown -> R.string.error_other
 }
 

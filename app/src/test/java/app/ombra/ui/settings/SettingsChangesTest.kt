@@ -79,6 +79,25 @@ class SettingsChangesTest {
     }
 
     @Test
+    fun onlyTheChangeToIncludeWithAChosenAppNeedsAConfirm() {
+        val chosen = base.withSplitApp("org.example.a", true)
+        val exclude = chosen.copy(splitMode = SplitMode.Exclude)
+        val include = chosen.copy(splitMode = SplitMode.Include)
+        assertTrue(chosen.splitModeNeedsConfirm(SplitMode.Include), "from Off")
+        assertTrue(exclude.splitModeNeedsConfirm(SplitMode.Include), "from Exclude")
+        assertFalse(include.splitModeNeedsConfirm(SplitMode.Include), "the mode is on already")
+
+        // With an empty list, all apps use the VPN.
+        assertFalse(base.splitModeNeedsConfirm(SplitMode.Include))
+        assertFalse(base.copy(splitMode = SplitMode.Exclude).splitModeNeedsConfirm(SplitMode.Include))
+
+        assertFalse(exclude.splitModeNeedsConfirm(SplitMode.Off))
+        assertFalse(include.splitModeNeedsConfirm(SplitMode.Off))
+        assertFalse(chosen.splitModeNeedsConfirm(SplitMode.Exclude))
+        assertFalse(include.splitModeNeedsConfirm(SplitMode.Exclude))
+    }
+
+    @Test
     fun dnsGoesWhereTheTunnelSendsIt() {
         val blocking = base.withBlockList(BlockList.Ads, true).withBlockList(BlockList.Malware, true)
         assertEquals(DnsRoute.Tunnel(2), blocking.dnsRoute())

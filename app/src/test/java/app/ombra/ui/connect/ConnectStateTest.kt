@@ -1,5 +1,6 @@
 package app.ombra.ui.connect
 
+import app.ombra.R
 import app.ombra.core.model.ConnectErrorCode
 import app.ombra.core.model.ExitSelector
 import app.ombra.core.model.OneExit
@@ -9,6 +10,7 @@ import app.ombra.core.model.TunnelArgs
 import app.ombra.core.model.TunnelMode
 import app.ombra.core.model.VpnStatus
 import app.ombra.ipc.Settings
+import app.ombra.ui.connectErrorText
 import app.ombra.ui.components.Hop
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -129,9 +131,24 @@ class ConnectStateTest {
             assertTrue(chosen(it).exitGone, "$it")
             assertEquals(ErrorFix.UseFastestExit, fixFor(ConnectErrorCode.Other, chosen(it)))
         }
+        assertEquals(R.string.error_exit_gone, connectErrorText(ConnectErrorCode.Other, chosen(ExitSelector.Exit("se-sto-002"))))
         // No list yet: nothing is known about the choice.
         val noList = connectUiState(status(VpnStatus.Disconnected), Settings(exit = ExitSelector.Exit("se-sto-002")), emptyList(), emptyList(), null, null)
         assertFalse(noList.exitGone)
+    }
+
+    @Test
+    fun oneChosenServerGetsTheExitFixAlsoWhileItIsListed() {
+        fun chosen(exit: ExitSelector) = state(connecting(args = TunnelArgs(exit = exit)))
+        val server = chosen(ExitSelector.Exit("se-sto-001"))
+        assertFalse(server.exitGone)
+        assertEquals(ErrorFix.UseFastestExit, fixFor(ConnectErrorCode.Other, server))
+        assertEquals(R.string.error_exit_server_chosen, connectErrorText(ConnectErrorCode.Other, server))
+        // Rust tries the other servers of a country or a city by itself.
+        listOf(ExitSelector.Any, ExitSelector.Country("se"), ExitSelector.City("se", "sto")).forEach {
+            assertNull(fixFor(ConnectErrorCode.Other, chosen(it)), "$it")
+            assertEquals(R.string.error_other, connectErrorText(ConnectErrorCode.Other, chosen(it)), "$it")
+        }
     }
 
     @Test

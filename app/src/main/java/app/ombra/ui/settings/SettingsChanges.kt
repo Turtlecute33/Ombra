@@ -52,6 +52,13 @@ const val UDP_MTU_STEP = 10
 fun Settings.withSplitApp(packageName: String, selected: Boolean): Settings =
     copy(splitApps = if (selected) splitApps + packageName else splitApps - packageName)
 
+/**
+ * Exclude and Include share one app list. With a list that is not empty, the change to Include
+ * puts all other apps outside the VPN at once, so the user must confirm it.
+ */
+fun Settings.splitModeNeedsConfirm(mode: SplitMode): Boolean =
+    mode == SplitMode.Include && splitMode != SplitMode.Include && splitApps.isNotEmpty()
+
 /** A host name field of Advanced: blank goes back to the default of the core. */
 fun Settings.withSniRelay(host: String): Settings = copy(sniRelay = host.trim().ifEmpty { null })
 

@@ -1,5 +1,6 @@
 package app.ombra.vpn
 
+import android.security.KeyStoreException
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -14,6 +15,7 @@ import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.security.ProviderException
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -41,7 +43,7 @@ open class KeystoreVault(
     sealed interface Read {
         class Secret(val bytes: ByteArray) : Read
 
-        /** No file, or one that can never open again: no Keystore key, a damaged file, an invalidated key. */
+        /** No file, or one that can never open again: no Keystore key, a damaged file, a damaged or invalidated key. */
         data object Gone : Read
 
         /** Maybe temporary, for example a Keystore that does not answer. */
@@ -54,7 +56,7 @@ open class KeystoreVault(
         return try {
             val blob = file.readBytes()
             if (blob.size <= 1 + IV_SIZE || blob[0] != VERSION) return gone("bad file")
-            val key = existingKey() ?: return gone("no Keystore key")
+            val key = existingKey() ?: return gone("no usable Keystore key")
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, blob, 1, IV_SIZE))
             cipher.updateAAD(aad)
@@ -98,9 +100,23 @@ open class KeystoreVault(
         if (file.exists() && !file.delete()) Log.w(logTag, "cannot delete the stored secret")
     }
 
+    /**
+     * The key, or null when there is none that can ever open again. Throws on an error that may pass.
+     * Not getEntry(): it gives null for each Keystore error, as if there were no key.
+     */
     private fun existingKey(): SecretKey? {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        return (keyStore.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+        return try {
+            keyStore.getKey(keyAlias, null) as? SecretKey
+        } catch (e: UnrecoverableKeyException) {
+            if (isLost(e)) null else throw e
+        }
+    }
+
+    /** A damaged key, or an invalidated one: getKey() throws without a cause only for a key that is lost. */
+    private fun isLost(e: UnrecoverableKeyException): Boolean {
+        val cause = e.cause ?: return true
+        return cause is KeyStoreException && cause.numericErrorCode == KeyStoreException.ERROR_KEY_CORRUPTED
     }
 
     /** Any StrongBox fault (StrongBoxUnavailableException is one ProviderException) falls back to the TEE. */
@@ -162,11 +178,18 @@ class WgKeyVault(dir: File) : KeystoreVault(dir, "wg_key.bin", "ombra_wg_key_v1"
 /**
  * The key that encrypts the Rust config.json (rust/UPSTREAM.md P13), with the account number and
  * the auth token. Rust resets a config that its key cannot open, so a new key is made only when the
- * old one is gone for good. A failure that may pass throws, so the core does not start this time
- * and the config stays.
+ * old one is gone for good. A failure that may pass gets more attempts for about 25 s, because no
+ * code starts an always-on VPN again after its service stops. Then it throws, so the core does not
+ * start this time and the config stays.
  */
-class ConfigKeyVault(dir: File) : KeystoreVault(dir, "config_key.bin", "ombra_config_key_v1", "ombra-config-key-v1", "OmbraConfigKeyVault") {
-    /** The stored key or a new one; null when a new one cannot be stored (config.json then stays plain text). */
+class ConfigKeyVault(
+    dir: File,
+    private val sleep: (Long) -> Unit = Thread::sleep,
+) : KeystoreVault(dir, "config_key.bin", "ombra_config_key_v1", "ombra-config-key-v1", "OmbraConfigKeyVault") {
+    /**
+     * The stored key or a new one; null when a new one cannot be stored (config.json then stays plain
+     * text). Blocks while it waits, so never on the main thread.
+     */
     fun loadOrCreate(): ByteArray? {
         var attempt = 1
         while (true) {
@@ -174,9 +197,8 @@ class ConfigKeyVault(dir: File) : KeystoreVault(dir, "config_key.bin", "ombra_co
                 is Read.Secret -> return read.bytes
                 Read.Gone -> return create()
                 is Read.Failed -> {
-                    if (attempt == ATTEMPTS) throw IllegalStateException("config key is not readable", read.error)
-                    attempt++
-                    Thread.sleep(RETRY_DELAY_MS)
+                    if (attempt == READ_ATTEMPTS) throw IllegalStateException("config key is not readable", read.error)
+                    waitAfter(attempt++)
                 }
             }
         }
@@ -184,14 +206,21 @@ class ConfigKeyVault(dir: File) : KeystoreVault(dir, "config_key.bin", "ombra_co
 
     private fun create(): ByteArray? {
         val key = ByteArray(KEY_SIZE).also { SecureRandom().nextBytes(it) }
-        if (store(key)) return key
+        for (attempt in 1..STORE_ATTEMPTS) {
+            if (store(key)) return key
+            if (attempt < STORE_ATTEMPTS) waitAfter(attempt)
+        }
         key.fill(0)
         return null
     }
 
+    /** 200 ms after the first attempt, then two times as long after each one. */
+    private fun waitAfter(attempt: Int) = sleep(RETRY_DELAY_MS shl (attempt - 1))
+
     private companion object {
         const val KEY_SIZE = 32
-        const val ATTEMPTS = 3
+        const val READ_ATTEMPTS = 8
+        const val STORE_ATTEMPTS = 3
         const val RETRY_DELAY_MS = 200L
     }
 }

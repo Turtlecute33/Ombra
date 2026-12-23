@@ -47,6 +47,14 @@ class ServicePolicyTest {
     }
 
     @Test
+    fun aRefusedRepeatCallKeepsTheForegroundButALostConsentDoesNot() {
+        // ForegroundServiceStartNotAllowedException is an IllegalStateException.
+        assertTrue(ServicePolicy.staysInForeground(IllegalStateException(), inForeground = true))
+        assertFalse(ServicePolicy.staysInForeground(IllegalStateException(), inForeground = false))
+        assertFalse(ServicePolicy.staysInForeground(SecurityException(), inForeground = true))
+    }
+
+    @Test
     fun disconnectNeedsNoForeground() {
         assertEquals(Start.Disconnect, ServicePolicy.start(OmbraVpnService.ACTION_DISCONNECT, inForeground = false, wanted = true))
     }

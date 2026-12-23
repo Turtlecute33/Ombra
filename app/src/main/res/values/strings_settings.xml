@@ -178,6 +178,13 @@
         <item quantity="one">%1$d app uses the VPN</item>
         <item quantity="other">%1$d apps use the VPN</item>
     </plurals>
+    <string name="split_include_confirm_title">Let other apps bypass the VPN?</string>
+    <plurals name="split_include_confirm">
+        <item quantity="one">Only the %1$d app in your list uses the VPN. All other apps bypass the VPN.</item>
+        <item quantity="other">Only the %1$d apps in your list use the VPN. All other apps bypass the VPN.</item>
+    </plurals>
+    <string name="split_include_confirm_ip">They can show your IP address.</string>
+    <string name="split_include_confirm_action">Let them bypass</string>
     <string name="split_include_empty">No app is chosen yet. Until you choose one, all apps use the VPN.</string>
     <string name="split_search">Search apps</string>
     <string name="split_show_system">Show system apps</string>

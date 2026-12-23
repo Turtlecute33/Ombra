@@ -68,11 +68,14 @@ Ombra/
                                account, onboarding, about), navigation, MainActivity
     src/main/aidl/app/ombra/ipc/   IOmbraCore.aidl, IStateListener.aidl, IResultCallback.aidl
   rust/obscura-core/           Upstream rustlib, vendored, plus our patches (one git commit per patch)
+  rust/quinn-proto/            quinn-proto 0.11.19 from crates.io with the patches Q1 to Q3 (rust/UPSTREAM.md)
   rust/UPSTREAM.md             Upstream commit, how to update, list of our patches
   scripts/build-rust.zsh       Builds libobscuravpn_client.so into app/src/main/jniLibs/arm64-v8a
   scripts/make-release-key.sh  Same pattern as Varco
   scripts/rust-notices.zsh     Writes the licence texts of the Rust crates into app/src/main/assets/licenses
   scripts/audit-rust.zsh       Checks the Rust crates against RustSec (cargo-deny), before each release tag
+                               (not rust/quinn-proto: read the RustSec list for that crate)
+  scripts/lab.zsh              Runs the labs of the core on this Mac or on a phone, and compares two builds
   docs/DESIGN.md, docs/research/
   LICENSE (GPL-3.0 text), README.md
 ```
@@ -369,8 +372,9 @@ Rust P4 (Stealth/QUIC path and shared data path), in this order:
   (large liveness probe every 10th busy probe; 3 large lost while small ones return -> reconnect
   without the floor). Without the floor: `initial_mtu(1350)` if allowed, black-hole cooldown 2 s,
   MTU discovery interval 60 s.
-- B2: ACK frequency request (threshold 10, max ack delay 5 ms). On by default; if a connection
+- B2: ACK frequency request to the relay (threshold 3, max ack delay 5 ms). On by default; if a connection
   with it closes with a QUIC protocol/transport error, turn it off for the rest of the process life.
+  The client's own ACKs for the relay's packets are P52: threshold 10 (`rust/UPSTREAM.md`).
 - B3: `datagram_send_buffer_size(256 KiB)`. B4: keep BBR (do NOT switch to Cubic, and do not remove
   the congestion control: on mobile data the ping during an upload was 1.2 to 2.2 s without it,
   `docs/research/device-test.md` 2026-11-10). It is a copy of quinn's BBR without the ProbeRTT state
@@ -381,7 +385,9 @@ Rust P4 (Stealth/QUIC path and shared data path), in this order:
   C3: no per-packet heap copy (buffer pool). C4: a decrypted packet from the exit counts as proof
   of life for the liveness checker. C5: the 1 Hz tick log goes to DEBUG and is never persisted.
 - D1: on a network change, rebind the QUIC endpoint to a new UDP socket bound to the new Android
-  Network (`android_setsocknetwork`), keep the TUN fd and the tunnel, send a liveness probe at once
+  Network (`android_setsocknetwork`), keep the TUN fd and the tunnel, send a liveness probe at once.
+  When the network is lost with no new one, a live tunnel first waits 5 s for the next network (P50),
+  and the move sends its first packet at once (quinn-proto patch Q3). Then, as before:
   (after-sleep strictness); fall back to a full reconnect if liveness is dead within about 3 s or
   the MTU floor decision changed. D2: same for Speed mode (new bound socket + WG keepalive; new
   tunnel if no reply in 3 s).
@@ -432,7 +438,8 @@ Android side:
   text tell the user (OMBRA-PRIV-003).
 - R8: strip `android.util.Log` calls below WARN in release (`-assumenosideeffects`); never log
   Status, AccountInfo, account numbers, tokens, keys or the `login` command.
-- Rust crates: `scripts/audit-rust.zsh` checks them against RustSec before each release tag. The API
+- Rust crates: `scripts/audit-rust.zsh` checks them against RustSec before each release tag, except the
+  patched copy in `rust/quinn-proto` (read the RustSec list for quinn-proto). The API
   TLS of the core trusts only the roots in `webpki-roots`, so an old root list stays in the app until
   a crate update (OMBRA-SEC-001, OMBRA-SEC-005).
 - Clipboard: sensitive flag; clear after 60 s when possible.
@@ -470,7 +477,12 @@ Android side:
   ICMP echo (uploads or downloads) as the apps. Method and findings: `docs/research/speed-lab.md`. The same link
   for each run, so congestion control changes compare without network noise:
   `cargo test --release --locked --offline --lib lab:: -- --ignored --nocapture --test-threads=1`.
-  It does not measure the phone's CPU or radio, or a real relay: a phone A/B checks the result.
+  It does not measure the phone's radio or a real relay: a phone A/B checks the result.
+- CPU lab (`rust/obscura-core/src/lab/bench.rs`): the same client code on the loopback interface with the
+  client on one worker thread, for the CPU time of each GB and the delay of a small packet. With
+  `scripts/lab.zsh run -d` it runs on a phone through adb, with the real TUN reader and writer on a socket
+  pair; `scripts/lab.zsh ab` runs two builds in turn and compares them. Method and results:
+  `docs/research/lab-2026-12.md`.
 - Kotlin JVM unit tests: JSON models against the sample JSON in `docs/research/rust-ffi.md`,
   `AccountNumber` (Verhoeff), settings serialization, sanitizer, state reducers.
 - Contract: the Rust test `kotlin_contract_test.rs` writes `app/src/test/resources/core-contract.json`

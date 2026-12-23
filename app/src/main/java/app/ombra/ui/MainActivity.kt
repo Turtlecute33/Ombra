@@ -134,10 +134,11 @@ class MainActivity : ComponentActivity() {
     /**
      * ACTION_CONNECT counts only through [CONNECT_ALIAS], which other apps cannot start. This
      * activity is exported (launcher), so another app could otherwise connect Ombra and push
-     * another VPN app aside.
+     * another VPN app aside. A start from Recents repeats the old intent of the task: that is no request.
      */
     private fun isConnectRequest(intent: Intent?): Boolean =
-        intent?.action == OmbraVpnService.ACTION_CONNECT && intent.component?.className == CONNECT_ALIAS
+        intent?.action == OmbraVpnService.ACTION_CONNECT && intent.component?.className == CONNECT_ALIAS &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
 
     /** Consent dialogs need a started activity. */
     private fun connectWhenStarted() {
