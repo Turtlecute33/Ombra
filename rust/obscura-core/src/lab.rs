@@ -5,7 +5,13 @@
 //! link emulator in the same process: a rate, a one-way delay and a drop-tail buffer for each direction. Each run gets
 //! the same link, so a change of the congestion control shows without the noise of a real network. The apps are Reno
 //! flows over ICMP echo (the exit answers an upload request with a short reply, as the ACK of a TCP upload, and a
-//! download request with 1280 bytes): as the TCP flows of apps, they fill the tunnel until they lose packets. A ping each 20 ms gives the RTT under load. Not measured: the CPU and the radio of a phone, a real relay.
+//! download request with 1280 bytes): as the TCP flows of apps, they fill the tunnel until they lose packets. A ping each 20 ms gives the RTT under load. Not measured: the radio of a phone, a real relay. The CPU is in `lab/bench.rs`.
+//!
+//! `LAB_REPEATS=n` runs each case n times and prints the median and the range of each number. `LAB_SEED` sets the
+//! random losses and the jitter of the link (the same in each run with the same number). Each run also prints `LAB`
+//! lines that `scripts/lab.zsh compare` reads, to compare two builds.
+
+mod bench;
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,6 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use etherparse::PacketBuilder;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::select;
@@ -25,12 +33,50 @@ use crate::constants::DEFAULT_RELAY_SNI;
 use crate::net::{new_quic, new_udp};
 use crate::quic_tuning::{MtuPolicy, QuicTuning, ack_frequency_enabled};
 use crate::quicwg::{QuicWgConn, QuicWgConnHandshaking, QuicWgConnPacketSender, TUNNEL_MTU};
-use crate::test_relay::{CLIENT_TUNNEL_IP, DOWNLOAD_MARKER, EXIT_TUNNEL_IP, TestRelay, UPLOAD_MARKER};
+use crate::test_relay::{BURST_MARKER, CLIENT_TUNNEL_IP, DOWNLOAD_MARKER, EXIT_TUNNEL_IP, TestRelay, UPLOAD_MARKER};
 use crate::tokio::AbortOnDrop;
 
 const PING_ID: u16 = 0xffff;
+const STREAM_ID: u16 = 0xfffe;
 const PING_GAP: Duration = Duration::from_millis(20);
 const PACKET_SIZE: usize = TUNNEL_MTU as usize;
+
+/// The numbers of one run of one phase, by name.
+type Metrics = Vec<(&'static str, f64)>;
+
+/// The number of runs of each case: `LAB_REPEATS`, or `default`.
+fn repeats(default: usize) -> usize {
+    env_number("LAB_REPEATS").map_or(default, |runs| runs as usize).max(1)
+}
+
+fn env_number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// One line that a script can read: the case, the phase, the run and each number.
+fn print_metrics(case: &str, phase: &str, run: usize, metrics: &Metrics) {
+    // One field must not hold a space.
+    let key = |name: &str| name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_");
+    let values: Vec<String> = metrics.iter().map(|(name, value)| format!("{name}={value:.3}")).collect();
+    println!("LAB case={} phase={} run={run} {}", key(case), key(phase), values.join(" "));
+}
+
+/// The median and the range of each number over the runs of one phase. A run whose tunnel failed has no valid numbers
+/// and is left out.
+fn print_summary(phase: &str, runs: &[&Metrics]) {
+    let runs: Vec<&Metrics> = runs.iter().copied().filter(|run| !run.contains(&("tunnel_ended", 1.0))).collect();
+    if runs.is_empty() {
+        println!("  {phase}: no run with a working tunnel");
+        return;
+    }
+    println!("  {phase} ({} runs)", runs.len());
+    for (index, (name, _)) in runs[0].iter().enumerate() {
+        let mut values: Vec<f64> = runs.iter().map(|run| run[index].1).collect();
+        values.sort_by(f64::total_cmp);
+        let median = (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0;
+        println!("    {name:<20} {median:>12.2}  [{:.2} .. {:.2}]", values[0], values[values.len() - 1]);
+    }
+}
 
 /// One direction of a link.
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +161,7 @@ struct ShapedPath {
 }
 
 impl ShapedPath {
-    fn spawn(upstream: SocketAddr, link: Link) -> Self {
+    fn spawn(upstream: SocketAddr, link: Link, seed: u64) -> Self {
         let (client_side, relay_side) = (loopback_socket(None), loopback_socket(Some(upstream)));
         let addr = client_side.local_addr().unwrap();
         let link = Arc::new(Mutex::new(link));
@@ -129,6 +175,7 @@ impl ShapedPath {
             Arc::clone(&drops),
             true,
             Arc::clone(&up_bytes),
+            StdRng::seed_from_u64(seed),
         );
         let downlink = shape(
             relay_side,
@@ -138,6 +185,7 @@ impl ShapedPath {
             Arc::clone(&drops),
             false,
             Arc::clone(&down_bytes),
+            StdRng::seed_from_u64(seed ^ 0x5eed),
         );
         let tasks = [AbortOnDrop::spawn(uplink), AbortOnDrop::spawn(downlink)];
         Self { addr, link, drops, up_bytes, down_bytes, _tasks: tasks }
@@ -161,7 +209,7 @@ fn loopback_socket(connect: Option<SocketAddr>) -> Arc<UdpSocket> {
 }
 
 /// One direction: a FIFO that sends at the link rate and drops what does not fit its buffer, then the delay. It counts
-/// the bytes that it carries in `bytes`.
+/// the bytes that it carries in `bytes`. `random` gives the losses and the jitter.
 async fn shape(
     from: Arc<UdpSocket>,
     to: Arc<UdpSocket>,
@@ -170,6 +218,7 @@ async fn shape(
     drops: Arc<AtomicU64>,
     up: bool,
     bytes: Arc<AtomicU64>,
+    mut random: StdRng,
 ) {
     let mut queue = VecDeque::<(Instant, Vec<u8>)>::new();
     let (mut next_free, mut last_due) = (Instant::now(), Instant::now());
@@ -186,13 +235,13 @@ async fn shape(
                 let now = Instant::now();
                 next_free = next_free.max(now);
                 if len > dir.max_datagram
-                    || rand::random::<u32>() % 1000 < dir.loss_permille || next_free - now > Duration::from_millis(dir.buffer_ms) {
+                    || random.gen_range(0..1000) < dir.loss_permille || next_free - now > Duration::from_millis(dir.buffer_ms) {
                     drops.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 next_free += Duration::from_nanos(len as u64 * 8_000 / dir.mbit);
                 bytes.fetch_add(len as u64, Ordering::Relaxed);
-                let jitter = Duration::from_micros(rand::random::<u64>() % (dir.jitter_ms * 1000 + 1));
+                let jitter = Duration::from_micros(random.gen_range(0..=dir.jitter_ms * 1000));
                 last_due = last_due.max(next_free + Duration::from_millis(dir.delay_ms) + jitter);
                 queue.push_back((last_due, buffer[..len].to_vec()));
             }
@@ -339,9 +388,12 @@ struct Opts {
     padding: bool,
     ping_gap: Option<Duration>,
     download: bool,
+    /// A stream from the exit that needs almost no packet from the client, as a video that is only received: one small
+    /// request each gap asks for this number of full-size packets.
+    stream: Option<(u16, Duration)>,
 }
 
-const STEALTH: Opts = Opts { padding: true, ping_gap: Some(PING_GAP), download: false };
+const STEALTH: Opts = Opts { padding: true, ping_gap: Some(PING_GAP), download: false, stream: None };
 
 /// Runs the phases on one tunnel in Stealth mode with padding, and prints one line for each phase.
 async fn run(name: &str, phases: &[Phase]) {
@@ -349,9 +401,24 @@ async fn run(name: &str, phases: &[Phase]) {
 }
 
 async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
+    let mut runs = Vec::new();
+    for run in 0..repeats(1) {
+        runs.push(run_once(name, opts, phases, run).await);
+    }
+    if runs.len() > 1 {
+        println!("\n{name}: median [min .. max] of {} runs", runs.len());
+        for (index, phase) in phases.iter().enumerate() {
+            print_summary(phase.label, &runs.iter().map(|run| &run[index]).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// One run of the phases. Returns the numbers of each phase.
+async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<Metrics> {
     let frame_padding = opts.padding;
     let relay = TestRelay::spawn();
-    let path = ShapedPath::spawn(relay.addr, phases[0].link);
+    let seed = env_number("LAB_SEED").unwrap_or(1) + run as u64;
+    let path = ShapedPath::spawn(relay.addr, phases[0].link, seed);
     let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
     let tuning = QuicTuning { frame_padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
     let handshaking = QuicWgConnHandshaking::start_quic("lab".into(), &endpoint, path.addr, relay.cert.clone(), DEFAULT_RELAY_SNI, tuning)
@@ -363,9 +430,12 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
     let sender = QuicWgConnPacketSender::new(Some(&conn));
     let (replies, mut received) = mpsc::unbounded_channel::<Vec<Bytes>>();
     let receiver_conn = conn.clone();
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let receiver_ended = ended.clone();
     let _receiver = AbortOnDrop::spawn(async move {
         let error = receiver_conn.forward_to(|packets| drop(replies.send(std::mem::take(packets)))).await;
         println!("  tunnel ended: {error:?}");
+        receiver_ended.store(true, Ordering::Relaxed);
     });
 
     println!("\n{name}");
@@ -373,7 +443,10 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
         "  phase                       | Mbit/s | link up | down | ping p50 / p95 / max ms | lost pings | app losses | link drops | QUIC lost | datagrams | UDP tx | cwnd KB"
     );
     let mut flows = Vec::new();
+    let mut results = Vec::new();
     let (mut ping_seq, mut open_pings) = (0u16, VecDeque::<(u16, Instant)>::new());
+    // The stream: the last sequence number of each burst that is not complete, and when its request went out.
+    let (mut stream_seq, mut open_bursts) = (0u16, VecDeque::<(u16, Instant)>::new());
     for (index, phase) in phases.iter().enumerate() {
         path.set(phase.link);
         if !phase.keep {
@@ -387,7 +460,9 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
         let up_bytes_before = path.up_bytes.load(Ordering::Relaxed);
         let down_bytes_before = path.down_bytes.load(Ordering::Relaxed);
         let (mut pings, mut lost_pings) = (Vec::new(), 0usize);
+        let (mut stream_packets, mut burst_times, mut lost_bursts) = (0u64, Vec::new(), 0usize);
         let start = Instant::now();
+        let mut next_burst = start;
         let end = start + Duration::from_secs(phase.secs);
         let (mut next_ping, mut tick, mut out) = (start, interval(Duration::from_millis(1)), Vec::new());
         while Instant::now() < end {
@@ -400,6 +475,13 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
                                 lost_pings += position;
                                 pings.push(now - open_pings[position].1);
                                 open_pings.drain(..=position);
+                            }
+                        } else if id == STREAM_ID {
+                            stream_packets += 1;
+                            if let Some(position) = open_bursts.iter().position(|(last, _)| *last == seq) {
+                                lost_bursts += position;
+                                burst_times.push(now - open_bursts[position].1);
+                                open_bursts.drain(..=position);
                             }
                         } else if let Some(flow) = flows.iter_mut().find(|flow| flow.id == id) {
                             flow.on_reply(seq, now);
@@ -421,6 +503,14 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
                 ping_seq = ping_seq.wrapping_add(1);
                 next_ping += ping_gap;
             }
+            if let Some((packets, gap)) = opts.stream
+                && now >= next_burst
+            {
+                out.push(marked_echo(STREAM_ID, stream_seq, 64, &[BURST_MARKER, &packets.to_be_bytes()].concat()));
+                stream_seq = stream_seq.wrapping_add(packets);
+                open_bursts.push_back((stream_seq.wrapping_sub(1), now));
+                next_burst += gap;
+            }
             if !out.is_empty() {
                 sender.send(out.iter().map(Vec::as_slice));
                 out.clear();
@@ -434,24 +524,63 @@ async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
             let index = ((pings.len() as f64 - 1.0) * quantile).round() as usize;
             pings.get(index).map_or(f64::NAN, |rtt| rtt.as_secs_f64() * 1000.0)
         };
+        let secs = phase.secs as f64;
+        let mbit = |bytes: u64| (bytes * 8) as f64 / (secs * 1e6);
+        let metrics: Metrics = vec![
+            ("mbit", mbit(acked * PACKET_SIZE as u64)),
+            ("link_up_mbit", mbit(path.up_bytes.load(Ordering::Relaxed) - up_bytes_before)),
+            ("link_down_mbit", mbit(path.down_bytes.load(Ordering::Relaxed) - down_bytes_before)),
+            ("ping_p50_ms", ms(0.5)),
+            ("ping_p95_ms", ms(0.95)),
+            ("ping_max_ms", ms(1.0)),
+            ("lost_pings", lost_pings as f64),
+            ("app_losses", losses as f64),
+            ("link_drops", (path.drops.load(Ordering::Relaxed) - drops_before) as f64),
+            ("quic_lost", (stats.path.lost_packets - stats_before.path.lost_packets) as f64),
+            ("datagrams", (stats.frame_tx.datagram - stats_before.frame_tx.datagram) as f64),
+            ("udp_tx", (stats.udp_tx.datagrams - stats_before.udp_tx.datagrams) as f64),
+            ("cwnd_kb", (stats.path.cwnd / 1000) as f64),
+            // 1: the tunnel failed in this phase or before it, so the numbers of the phase mean nothing.
+            ("tunnel_ended", f64::from(u8::from(ended.load(Ordering::Relaxed)))),
+        ];
+        let mut metrics = metrics;
+        if opts.stream.is_some() {
+            burst_times.sort();
+            let burst_ms = |quantile: f64| {
+                let index = ((burst_times.len() as f64 - 1.0) * quantile).round() as usize;
+                burst_times.get(index).map_or(f64::NAN, |time| time.as_secs_f64() * 1000.0)
+            };
+            // The time from the request to the last packet of its burst: the path, plus the time that the relay needs
+            // to send the burst.
+            metrics.extend([
+                ("stream_mbit", mbit(stream_packets * PACKET_SIZE as u64)),
+                ("burst_p50_ms", burst_ms(0.5)),
+                ("burst_p95_ms", burst_ms(0.95)),
+                ("lost_bursts", (lost_bursts + open_bursts.len()) as f64),
+            ]);
+        }
+        let value = |index: usize| metrics[index].1;
         println!(
             "  {:<27} | {:>6.1} | {:>7.1} | {:>5.1} | {:>6.0} / {:>5.0} / {:>5.0}     | {:>10} | {:>10} | {:>10} | {:>9} | {:>9} | {:>6} | {:>7}",
             phase.label,
-            (acked * PACKET_SIZE as u64 * 8) as f64 / (phase.secs as f64 * 1e6),
-            ((path.up_bytes.load(Ordering::Relaxed) - up_bytes_before) * 8) as f64 / (phase.secs as f64 * 1e6),
-            ((path.down_bytes.load(Ordering::Relaxed) - down_bytes_before) * 8) as f64 / (phase.secs as f64 * 1e6),
-            ms(0.5),
-            ms(0.95),
-            ms(1.0),
-            lost_pings,
-            losses,
-            path.drops.load(Ordering::Relaxed) - drops_before,
-            stats.path.lost_packets - stats_before.path.lost_packets,
-            stats.frame_tx.datagram - stats_before.frame_tx.datagram,
-            stats.udp_tx.datagrams - stats_before.udp_tx.datagrams,
-            stats.path.cwnd / 1000,
+            value(0),
+            value(1),
+            value(2),
+            value(3),
+            value(4),
+            value(5),
+            value(6),
+            value(7),
+            value(8),
+            value(9),
+            value(10),
+            value(11),
+            value(12),
         );
+        print_metrics(name, phase.label, run, &metrics);
+        results.push(metrics);
     }
+    results
 }
 
 const fn phase(label: &'static str, secs: u64, link: Link, flows: usize, keep: bool) -> Phase {
@@ -710,6 +839,30 @@ async fn lab_download_slow_uplink() {
             phase("4 flows, next 15 s", 15, link, 4, true),
         ];
         run_with(name, Opts { padding, download: true, ..STEALTH }, &phases).await;
+    }
+}
+
+/// A stream from the exit that needs almost no packet from the client: 2 and then 10 Mbit/s in bursts each 100 ms,
+/// with no ping. The client then sends its QUIC ACKs alone, so the stream shows what the relay does with the ACK
+/// policy of the client (quinn-proto patch Q2). The last case is a call: one packet each 20 ms in each direction, so
+/// each ACK can go with the next packet of the client, and `udp_tx` must not be more than one packet for each
+/// request. `LAB_RELAY_BBR=1` gives the relay quinn's BBR.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 50 s"]
+async fn lab_one_way_stream() {
+    let link = Link::downlink(50, 20, 100);
+    for (packets, gap_ms, name) in [
+        (20, 100, "one-way stream, 2 Mbit/s: 50 Mbit/s down, RTT 20 ms"),
+        (100, 100, "one-way stream, 10 Mbit/s"),
+        (1, 20, "call: one packet each 20 ms"),
+    ] {
+        let opts = Opts { ping_gap: None, stream: Some((packets, Duration::from_millis(gap_ms))), ..STEALTH };
+        run_with(
+            name,
+            opts,
+            &[phase("first 5 s", 5, link, 0, false), phase("next 10 s", 10, link, 0, false)],
+        )
+        .await;
     }
 }
 

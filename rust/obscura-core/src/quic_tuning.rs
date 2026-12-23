@@ -33,6 +33,15 @@ const DATAGRAM_SEND_BUFFER_SIZE: usize = 256 * 1024;
 /// a short path the window stays at 4 packets: on loopback the tunnel ran at 8 to 18 Mbit/s for seconds
 /// (`rust/PERF.md`).
 const ACK_ELICITING_THRESHOLD: u32 = 3;
+/// The client's own ACK policy (quinn-proto patch Q2, Ombra patch P52): up to 10 packets of the relay wait for their
+/// ACK, and the 11th causes it at once; before, each second packet did. The ACK also goes a quarter of the round-trip
+/// time after the second packet, at the latest. quinn sent each such ACK in its own packet at once, before the inner
+/// packet that answers the same data was read from the TUN, and with padding that packet has the full size: a
+/// download at video rate sent about as many packets up as it got down. Now the ACK goes with the next inner packet
+/// in most cases. The numbers are in `docs/research/lab-2026-12.md`: on the phone the uplink of a 25 Mbit/s download
+/// fell by about half. 25 gave little more and made uploads slower, because the exit's answers then wait for their
+/// ACK.
+const LOCAL_ACK_THRESHOLD: u64 = 10;
 const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// `calculate_min_window` of quinn-proto 0.11 `congestion/bbr`: 4 packets.
 const BBR_MIN_WINDOW_PACKETS: u32 = 4;
@@ -133,6 +142,7 @@ impl QuicTuning {
         transport_config.mtu_discovery_config(Some(mtu_discovery_config));
         transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE);
         transport_config.pad_to_mtu(self.frame_padding);
+        transport_config.local_ack_eliciting_threshold(LOCAL_ACK_THRESHOLD);
         if self.ack_frequency {
             let mut ack_frequency_config = AckFrequencyConfig::default();
             ack_frequency_config.ack_eliciting_threshold(VarInt::from_u32(ACK_ELICITING_THRESHOLD));

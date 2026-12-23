@@ -1,0 +1,615 @@
+//! CPU lab: the CPU time of the Stealth data path for each GB, and the time of a small packet through the tunnel.
+//!
+//! The link lab (`lab.rs`) shows the behaviour on a slow link. Here there is no link: the client, the relay and the
+//! exit talk on the loopback interface, so only the CPU is the limit. The client runs as on Android: one tokio
+//! worker thread for the whole data path. On Android it also has the real TUN reader
+//! task and writer thread (`android/tunnel.rs`), on a socket pair in place of the TUN. The relay and the apps have
+//! their own threads, and the CPU time of the client thread is counted alone.
+//!
+//! The apps send as TCP does: one ACK for two full-size segments. A case has a window that grows until packets are
+//! lost (the most that the CPU can carry) or a fixed rate (the CPU cost of a video stream), and a small echo request
+//! each 20 ms for the delay.
+//!
+//! Mac: `scripts/lab.zsh run lab::bench::bench_padding`. Phone or emulator (Linux UDP with GSO and GRO, the real
+//! CPU): `scripts/lab.zsh run -d lab::bench::bench_padding`. Two builds in turn: `scripts/lab.zsh ab`.
+//! `LAB_REPEATS` (default 3), `LAB_SECS` (default 8) and `LAB_CASES` (a part of a case name) change the runs.
+//! `LAB_CLIENT_CPU=n` (Linux, Android) keeps the client thread on CPU n and the other threads off it: on a phone with
+//! fast and slow cores the CPU time of the same work changes with the core.
+//! The numbers are estimates for one machine: compare builds on the same machine, with the runs in turn. The CPU
+//! time at a fixed rate changes with the core and its clock frequency. A `max` case shows the limit of the client
+//! only when `client_cpu_pct` is near 100: on a phone the test relay, which runs on the other cores, is the limit of
+//! the download, and the number then shows the relay. The cost for each GB is valid in both cases.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::runtime::{Builder, Runtime};
+use uuid::Uuid;
+
+use super::{Metrics, PACKET_SIZE, PING_ID, echo, env_number, marked_echo, print_metrics, print_summary, repeats, reply_id_seq};
+use crate::constants::DEFAULT_RELAY_SNI;
+use crate::net::{RelayEndpoint, new_quic, new_udp};
+use crate::quic_tuning::{MtuPolicy, QuicTuning, ack_frequency_enabled};
+use crate::quicwg::{QuicWgConn, QuicWgConnHandshaking, QuicWgConnPacketSender};
+use crate::test_relay::{BURST_MARKER, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, SILENT_MARKER, TestRelay, UPLOAD_MARKER};
+
+const FLOW_ID: u16 = 1;
+/// The kernel queue of a TUN interface holds 500 packets and drops the next ones.
+const TUN_QUEUE: usize = 500;
+const WARM_UP: Duration = Duration::from_secs(2);
+/// A unit with no reply for this long is lost, with all units before it.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+/// The largest window in units: 4096 full-size packets, as some MB of TCP windows.
+const MAX_WINDOW: f64 = 2048.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    Up,
+    Down,
+}
+
+/// What the apps do in one case.
+#[derive(Clone, Copy)]
+struct Load {
+    direction: Direction,
+    /// As much as the tunnel carries: a window that grows until a loss, as the windows of all TCP flows together.
+    max: bool,
+    /// A fixed rate in Mbit/s.
+    paced_mbit: Option<u64>,
+    ping_gap: Duration,
+}
+
+#[derive(Default)]
+struct Counts {
+    rx_bytes: u64,
+    /// Requests that the queue of the TUN stand-in did not take.
+    tx_drops: u64,
+    lost_units: u64,
+    lost_pings: u64,
+    pings: Vec<Duration>,
+}
+
+/// The apps of one case. A unit is two full-size packets and their one ACK: an upload unit is a request without a reply
+/// and a request with a short reply, a download unit is a small request with two full-size replies.
+struct App {
+    load: Load,
+    requests: Vec<Vec<u8>>,
+    ping: Vec<u8>,
+    next_seq: u16,
+    sent_units: u64,
+    /// The sequence number of the last reply of each unit that waits for it (always odd), and the number of the unit.
+    open: VecDeque<(u16, u64)>,
+    /// The window in units, as TCP Reno: it grows by one for each reply until the first loss, then by one for each
+    /// window of replies, and a loss halves it. A fixed window larger than the TUN queue loses packets without end.
+    window: f64,
+    slow_start: bool,
+    /// Losses of units before this one are of a loss that already halved the window.
+    recovery_end: u64,
+    last_reply: Instant,
+    next_unit: Instant,
+    next_ping: Instant,
+    ping_seq: u16,
+    open_pings: VecDeque<(u16, Instant)>,
+    count: Counts,
+}
+
+impl App {
+    fn new(load: Load) -> Self {
+        let requests = match load.direction {
+            Direction::Up => vec![
+                marked_echo(FLOW_ID, 0, PACKET_SIZE, SILENT_MARKER),
+                marked_echo(FLOW_ID, 0, PACKET_SIZE, UPLOAD_MARKER),
+            ],
+            Direction::Down => vec![marked_echo(FLOW_ID, 0, 64, &[BURST_MARKER, &[0, 2]].concat())],
+        };
+        let now = Instant::now();
+        Self {
+            load,
+            requests,
+            ping: echo(PING_ID, 0, 64),
+            next_seq: 0,
+            sent_units: 0,
+            open: VecDeque::new(),
+            window: 16.0,
+            slow_start: true,
+            recovery_end: 0,
+            last_reply: now,
+            next_unit: now,
+            next_ping: now,
+            ping_seq: 0,
+            open_pings: VecDeque::new(),
+            count: Counts::default(),
+        }
+    }
+
+    fn run_until(&mut self, tun: &mut AppTun, end: Instant) {
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                return;
+            }
+            self.send_units(tun, now);
+            if now >= self.next_ping {
+                set_seq(&mut self.ping, self.ping_seq);
+                tun.send(&self.ping);
+                self.open_pings.push_back((self.ping_seq, now));
+                self.ping_seq = self.ping_seq.wrapping_add(1);
+                self.next_ping += self.load.ping_gap;
+                if self.open_pings.len() > 64 {
+                    self.open_pings.pop_front();
+                    self.count.lost_pings += 1;
+                }
+            }
+            let mut wake = end.min(self.next_ping).min(now + Duration::from_millis(2));
+            if self.load.paced_mbit.is_some() {
+                wake = wake.min(self.next_unit);
+            }
+            tun.receive(wake.saturating_duration_since(now), |packet| self.on_packet(packet));
+            if !self.open.is_empty() && self.last_reply.elapsed() > REPLY_TIMEOUT {
+                self.on_loss(self.open.len() as u64, self.sent_units);
+                self.open.clear();
+            }
+        }
+    }
+
+    fn send_units(&mut self, tun: &mut AppTun, now: Instant) {
+        let Some(mbit) = self.load.paced_mbit else {
+            while self.load.max && (self.open.len() as f64) < self.window {
+                self.send_unit(tun);
+            }
+            return;
+        };
+        let gap = Duration::from_nanos(2 * PACKET_SIZE as u64 * 8_000 / mbit);
+        let mut burst = 0;
+        while now >= self.next_unit && burst < 32 {
+            self.send_unit(tun);
+            self.next_unit += gap;
+            burst += 1;
+        }
+        // After a long stop, go on at the rate: do not send what the stop left out.
+        if burst == 32 {
+            self.next_unit = now + gap;
+        }
+    }
+
+    fn send_unit(&mut self, tun: &mut AppTun) {
+        for (offset, request) in self.requests.iter_mut().enumerate() {
+            set_seq(request, self.next_seq.wrapping_add(offset as u16));
+            if !tun.send(request) {
+                self.count.tx_drops += 1;
+            }
+        }
+        if self.open.is_empty() {
+            self.last_reply = Instant::now();
+        }
+        self.open.push_back((self.next_seq.wrapping_add(1), self.sent_units));
+        self.next_seq = self.next_seq.wrapping_add(2);
+        self.sent_units += 1;
+        // Only at a fixed rate into a tunnel that does not answer.
+        if self.open.len() > 16384 {
+            self.open.pop_front();
+            self.count.lost_units += 1;
+        }
+    }
+
+    /// `lost` units are lost, the last one before unit `before`.
+    fn on_loss(&mut self, lost: u64, before: u64) {
+        self.count.lost_units += lost;
+        if before > self.recovery_end {
+            self.window = (self.window / 2.0).max(4.0);
+            self.slow_start = false;
+            self.recovery_end = self.sent_units;
+        }
+    }
+
+    fn on_packet(&mut self, packet: &[u8]) {
+        let Some((id, seq)) = reply_id_seq(packet) else { return };
+        if id == PING_ID {
+            if let Some(position) = self.open_pings.iter().position(|(open, _)| *open == seq) {
+                self.count.lost_pings += position as u64;
+                self.count.pings.push(self.open_pings[position].1.elapsed());
+                self.open_pings.drain(..=position);
+            }
+            return;
+        }
+        self.count.rx_bytes += packet.len() as u64;
+        // The tunnel keeps the order, so a reply after units without a reply means that those are lost.
+        if seq & 1 == 1
+            && let Some(position) = self.open.iter().position(|(open, _)| *open == seq)
+        {
+            if position > 0 {
+                self.on_loss(position as u64, self.open[position].1);
+            }
+            self.open.drain(..=position);
+            self.last_reply = Instant::now();
+            let growth = if self.slow_start { 1.0 } else { 1.0 / self.window };
+            self.window = (self.window + growth).min(MAX_WINDOW);
+        }
+    }
+}
+
+/// Writes the sequence number of an echo request. The ICMP checksum stays as it was: the test exit does not check it.
+fn set_seq(packet: &mut [u8], seq: u16) {
+    packet[26..28].copy_from_slice(&seq.to_be_bytes());
+}
+
+/// The app side of the TUN stand-in: a queue to the reader task that drops when it is full, as the TUN does, and the
+/// packets that the client gives to the TUN.
+#[cfg(not(target_os = "android"))]
+struct AppTun {
+    to_client: tokio::sync::mpsc::Sender<Vec<u8>>,
+    from_client: std::sync::mpsc::Receiver<Vec<bytes::Bytes>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl AppTun {
+    /// A reader task as the one of `android/tunnel.rs` (batches of 100 packets, a yield after a full batch), and the
+    /// packets for the TUN go to the app thread at once.
+    fn attach(client: &Runtime, conn: &Arc<QuicWgConn>, ended: Arc<AtomicBool>) -> Self {
+        let (to_client, mut packets) = tokio::sync::mpsc::channel::<Vec<u8>>(TUN_QUEUE);
+        let sender = QuicWgConnPacketSender::new(Some(conn));
+        client.spawn(async move {
+            let mut batch = Vec::with_capacity(100);
+            while packets.recv_many(&mut batch, 100).await > 0 {
+                sender.send(batch.iter().map(Vec::as_slice));
+                let full_batch = batch.len() == 100;
+                batch.clear();
+                if full_batch {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let (to_app, from_client) = std::sync::mpsc::channel();
+        let conn = conn.clone();
+        client.spawn(async move {
+            let error = conn.forward_to(|packets| drop(to_app.send(std::mem::take(packets)))).await;
+            println!("  tunnel ended: {error:?}");
+            ended.store(true, Ordering::Relaxed);
+        });
+        Self { to_client, from_client }
+    }
+
+    fn send(&mut self, packet: &[u8]) -> bool {
+        self.to_client.try_send(packet.to_vec()).is_ok()
+    }
+
+    /// Waits up to `wait` for packets from the client and gives each one to `on_packet`.
+    fn receive(&mut self, wait: Duration, mut on_packet: impl FnMut(&[u8])) {
+        let Ok(first) = self.from_client.recv_timeout(wait) else { return };
+        for batch in std::iter::once(first).chain(self.from_client.try_iter().take(64)) {
+            batch.iter().for_each(|packet| on_packet(packet));
+        }
+    }
+}
+
+/// The app end of a socket pair in place of the TUN. The client end has the reader task and the writer thread of the
+/// app (`android/tunnel.rs`). A full socket buffer drops, as a full TUN queue does.
+#[cfg(target_os = "android")]
+struct AppTun {
+    socket: socket2::Socket,
+    buffer: Vec<u8>,
+}
+
+#[cfg(target_os = "android")]
+impl AppTun {
+    fn attach(client: &Runtime, conn: &Arc<QuicWgConn>, ended: Arc<AtomicBool>) -> Self {
+        use socket2::{Domain, Socket, Type};
+        let (client_end, app_end) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+        client_end.set_nonblocking(true).unwrap();
+        // The kernel counts about 2.3 KiB for a packet of 1280 bytes and doubles the value that it gets.
+        let _ = app_end.set_send_buffer_size(TUN_QUEUE * 2300 / 2);
+        let _ = client_end.set_send_buffer_size(4 << 20);
+        let sender = QuicWgConnPacketSender::new(Some(conn));
+        let tun = {
+            let _context = client.enter();
+            crate::android::tunnel::Tun::spawn(client_end.into(), crate::quicwg::TUNNEL_MTU, sender)
+                .unwrap_or_else(|_| panic!("no fd watcher for the socket pair"))
+        };
+        let conn = conn.clone();
+        client.spawn(async move {
+            let error = conn.forward_to(|packets| tun.write_batch(packets)).await;
+            println!("  tunnel ended: {error:?}");
+            ended.store(true, Ordering::Relaxed);
+        });
+        Self { socket: app_end, buffer: vec![0u8; 2048] }
+    }
+
+    fn send(&mut self, packet: &[u8]) -> bool {
+        self.socket.send_with_flags(packet, libc::MSG_DONTWAIT).is_ok()
+    }
+
+    fn receive(&mut self, wait: Duration, mut on_packet: impl FnMut(&[u8])) {
+        use std::os::fd::AsRawFd;
+        let fd = self.socket.as_raw_fd();
+        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let timeout = libc::timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ };
+        // SAFETY: one valid pollfd and a valid timeout, no signal mask.
+        if unsafe { libc::ppoll(&mut poll, 1, &timeout, std::ptr::null()) } <= 0 {
+            return;
+        }
+        for _ in 0..256 {
+            // SAFETY: the kernel writes at most the length of the buffer.
+            let len = unsafe { libc::recv(fd, self.buffer.as_mut_ptr().cast(), self.buffer.len(), libc::MSG_DONTWAIT) };
+            if len <= 0 {
+                return;
+            }
+            on_packet(&self.buffer[..len as usize]);
+        }
+    }
+}
+
+/// A runtime whose threads have `name`. `client`: the thread of the client; the others are the relay.
+fn runtime(name: &str, workers: usize, client: bool) -> Runtime {
+    Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name(name)
+        .on_thread_start(move || place_thread(client))
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Keeps the calling thread where its CPU time repeats best. macOS: the class that the performance cores take first.
+/// Linux and Android with `LAB_CLIENT_CPU`: the client thread on that CPU and all other threads off it.
+fn place_thread(client: bool) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the call changes only the class of the calling thread.
+    unsafe {
+        let _ = client;
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(client_cpu) = env_number("LAB_CLIENT_CPU") {
+        // SAFETY: a zeroed `cpu_set_t` is an empty set, the CPU numbers are below its size, and pid 0 is the calling
+        // thread.
+        unsafe {
+            let mut cpus: libc::cpu_set_t = std::mem::zeroed();
+            // More CPUs than a phone or a PC has, and less than the set holds (1024).
+            for cpu in 0..256usize {
+                if (cpu == client_cpu as usize) == client {
+                    libc::CPU_SET(cpu, &mut cpus);
+                }
+            }
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &cpus);
+        }
+    }
+}
+
+fn cpu_time(clock: libc::clockid_t) -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the call writes one timespec.
+    unsafe { libc::clock_gettime(clock, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// What `/proc` tells about the threads with one name (Linux and Android).
+#[derive(Clone, Copy, Default)]
+struct ThreadTimes {
+    cpu: Duration,
+    /// The part of the CPU time in the kernel: system calls, in ticks of 10 ms.
+    kernel: Duration,
+    /// How many times the threads went to sleep.
+    sleeps: u64,
+}
+
+/// The CPU time of the threads of this process by name, from `/proc` (Linux and Android; empty on other systems).
+fn thread_times() -> BTreeMap<String, ThreadTimes> {
+    let mut times = BTreeMap::<String, ThreadTimes>::new();
+    for task in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+        let read = |file: &str| std::fs::read_to_string(task.path().join(file));
+        let (Ok(name), Ok(schedstat), Ok(status), Ok(stat)) = (read("comm"), read("schedstat"), read("status"), read("stat")) else {
+            continue;
+        };
+        let first_number = |text: &str| text.split_whitespace().next().and_then(|number| number.parse().ok()).unwrap_or(0);
+        let sleeps = status
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+            .map_or(0, first_number);
+        // The fields after the name in brackets: the 13th is the time in the kernel, in ticks of 10 ms.
+        let kernel_ticks = stat
+            .rsplit(')')
+            .next()
+            .and_then(|fields| fields.split_whitespace().nth(12))
+            .map_or(0, first_number);
+        let entry = times.entry(name.trim().to_owned()).or_default();
+        entry.cpu += Duration::from_nanos(first_number(&schedstat));
+        entry.kernel += Duration::from_millis(kernel_ticks * 10);
+        entry.sleeps += sleeps;
+    }
+    times
+}
+
+struct Snapshot {
+    at: Instant,
+    client_cpu: Duration,
+    process_cpu: Duration,
+    threads: BTreeMap<String, ThreadTimes>,
+    quic: quinn::ConnectionStats,
+    exit_rx_bytes: u64,
+}
+
+/// A tunnel in Stealth mode on the loopback interface: the client on one worker thread, the relay on three.
+struct Setup {
+    conn: Arc<QuicWgConn>,
+    /// The tunnel failed: its later numbers mean nothing.
+    ended: Arc<AtomicBool>,
+    tun: AppTun,
+    relay: TestRelay,
+    client: Runtime,
+    _endpoint: RelayEndpoint,
+    _relay_runtime: Runtime,
+}
+
+impl Setup {
+    fn new(padding: bool) -> Self {
+        let relay_runtime = runtime("lab-relay", 3, false);
+        let relay = relay_runtime.block_on(async { TestRelay::spawn() });
+        let client = runtime("lab-client", 1, true);
+        let (addr, cert, key, exit_key) = (relay.addr, relay.cert.clone(), relay.client_secret_key(), relay.exit_public_key);
+        let connect = async move {
+            let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
+            let tuning = QuicTuning { frame_padding: padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
+            let handshaking = QuicWgConnHandshaking::start_quic("bench".into(), &endpoint, addr, cert, DEFAULT_RELAY_SNI, tuning)
+                .await
+                .unwrap();
+            let conn = QuicWgConn::connect(handshaking, key, exit_key, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, Uuid::new_v4());
+            (Arc::new(conn.await.unwrap()), endpoint)
+        };
+        // On the worker thread, as each task of the client.
+        let (conn, endpoint) = client.block_on(client.spawn(connect)).unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let tun = AppTun::attach(&client, &conn, ended.clone());
+        Self { conn, ended, tun, relay, client, _endpoint: endpoint, _relay_runtime: relay_runtime }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        // The worker thread reads its own clock.
+        let client_cpu = self.client.spawn(async { cpu_time(libc::CLOCK_THREAD_CPUTIME_ID) });
+        Snapshot {
+            at: Instant::now(),
+            client_cpu: self.client.block_on(client_cpu).unwrap(),
+            process_cpu: cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID),
+            threads: thread_times(),
+            quic: self.conn.quic_stats().unwrap(),
+            exit_rx_bytes: self.relay.exit_rx_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Runs `load` for `secs` after the warm-up and returns the numbers of that time.
+    fn measure(&mut self, load: Load, secs: u64) -> Metrics {
+        let mut app = App::new(load);
+        app.run_until(&mut self.tun, Instant::now() + WARM_UP);
+        app.count = Counts::default();
+        let before = self.snapshot();
+        app.run_until(&mut self.tun, Instant::now() + Duration::from_secs(secs));
+        let after = self.snapshot();
+        let mut count = std::mem::take(&mut app.count);
+        // The liveness check needs about 5 s to end a tunnel that stopped. So the case is good only when the tunnel
+        // still answers a ping after it.
+        app.open_pings.clear();
+        let limit = Instant::now() + Duration::from_secs(8);
+        while app.count.pings.is_empty() && !self.ended.load(Ordering::Relaxed) && Instant::now() < limit {
+            app.run_until(&mut self.tun, Instant::now() + Duration::from_millis(50));
+        }
+        let ended = self.ended.load(Ordering::Relaxed) || app.count.pings.is_empty();
+
+        let elapsed = (after.at - before.at).as_secs_f64();
+        let data_bytes = match load.direction {
+            Direction::Up => after.exit_rx_bytes - before.exit_rx_bytes,
+            Direction::Down => count.rx_bytes,
+        };
+        let gb = data_bytes as f64 / 1e9;
+        if data_bytes == 0 && (load.max || load.paced_mbit.is_some()) {
+            println!("  no data in this case. QUIC: {:?}", after.quic);
+        }
+        let client_cpu = (after.client_cpu - before.client_cpu).as_secs_f64();
+        let thread = |name: &str| after.threads.get(name).zip(before.threads.get(name));
+        let thread_cpu = |name: &str| thread(name).map(|(after, before)| (after.cpu - before.cpu).as_secs_f64());
+        let (tx, rx) = (after.quic.udp_tx, after.quic.udp_rx);
+        let (tx_before, rx_before) = (before.quic.udp_tx, before.quic.udp_rx);
+        let mbit = |bytes: u64| bytes as f64 * 8.0 / (elapsed * 1e6);
+        let per = |count: u64, of: u64| if of == 0 { 0.0 } else { count as f64 / of as f64 };
+        count.pings.sort();
+        let ping_us = |quantile: f64| {
+            let index = ((count.pings.len() as f64 - 1.0) * quantile).round() as usize;
+            count.pings.get(index).map_or(f64::NAN, |rtt| rtt.as_secs_f64() * 1e6)
+        };
+        let mut metrics: Metrics = vec![
+            ("tunnel_ended", f64::from(u8::from(ended))),
+            ("mbit", mbit(data_bytes)),
+            ("client_cpu_pct", client_cpu / elapsed * 100.0),
+            ("client_ms_per_gb", if gb > 0.0 { client_cpu * 1000.0 / gb } else { 0.0 }),
+            (
+                "process_cpu_pct",
+                (after.process_cpu - before.process_cpu).as_secs_f64() / elapsed * 100.0,
+            ),
+            ("wire_up_mbit", mbit(tx.bytes - tx_before.bytes)),
+            ("wire_down_mbit", mbit(rx.bytes - rx_before.bytes)),
+            ("udp_tx_per_syscall", per(tx.datagrams - tx_before.datagrams, tx.ios - tx_before.ios)),
+            ("acks_tx_per_s", (after.quic.frame_tx.acks - before.quic.frame_tx.acks) as f64 / elapsed),
+            ("quic_lost", (after.quic.path.lost_packets - before.quic.path.lost_packets) as f64),
+            ("cwnd_kb", (after.quic.path.cwnd / 1000) as f64),
+            ("quic_rtt_us", after.quic.path.rtt.as_secs_f64() * 1e6),
+            ("lost_units", count.lost_units as f64),
+            ("tun_queue_drops", count.tx_drops as f64),
+            ("ping_p50_us", ping_us(0.5)),
+            ("ping_p95_us", ping_us(0.95)),
+            ("ping_p99_us", ping_us(0.99)),
+            ("ping_max_us", ping_us(1.0)),
+            ("lost_pings", count.lost_pings as f64),
+        ];
+        if let Some(writer_cpu) = thread_cpu("ombra-tun-tx") {
+            metrics.push(("tun_writer_cpu_pct", writer_cpu / elapsed * 100.0));
+            metrics.push(("tun_writer_ms_per_gb", if gb > 0.0 { writer_cpu * 1000.0 / gb } else { 0.0 }));
+        }
+        if let Some(relay_cpu) = thread_cpu("lab-relay") {
+            metrics.push(("relay_cpu_pct", relay_cpu / elapsed * 100.0));
+        }
+        if let Some((after, before)) = thread("lab-client") {
+            metrics.push(("client_sleeps_per_s", (after.sleeps - before.sleeps) as f64 / elapsed));
+            metrics.push(("client_kernel_pct", (after.kernel - before.kernel).as_secs_f64() / elapsed * 100.0));
+        }
+        metrics
+    }
+}
+
+fn cases() -> Vec<(&'static str, Load)> {
+    let load = |direction, max, paced_mbit| Load { direction, max, paced_mbit, ping_gap: Duration::from_millis(20) };
+    let all = vec![
+        ("idle", Load { ping_gap: Duration::from_millis(10), ..load(Direction::Up, false, None) }),
+        ("upload max", load(Direction::Up, true, None)),
+        ("download max", load(Direction::Down, true, None)),
+        ("upload 10 Mbit/s", load(Direction::Up, false, Some(10))),
+        ("download 25 Mbit/s", load(Direction::Down, false, Some(25))),
+        ("download 100 Mbit/s", load(Direction::Down, false, Some(100))),
+    ];
+    let filter = std::env::var("LAB_CASES").unwrap_or_default();
+    all.into_iter().filter(|(name, _)| name.contains(&filter)).collect()
+}
+
+fn bench(name: &str, padding: bool) {
+    let secs = env_number("LAB_SECS").unwrap_or(8);
+    let cases = cases();
+    // The thread of the apps.
+    place_thread(false);
+    // `LAB_LOG` prints the log of the core, for example `LAB_LOG=obscuravpn_client::liveness=info`.
+    if let Ok(filter) = std::env::var("LAB_LOG") {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    }
+    let mut runs = Vec::new();
+    for run in 0..repeats(3) {
+        // A new tunnel for each run, so that the runs share no congestion state and no queued packets.
+        let mut setup = Setup::new(padding);
+        let mut of_run = Vec::new();
+        for (case, load) in &cases {
+            let metrics = setup.measure(*load, secs);
+            print_metrics(name, case, run, &metrics);
+            let failed = metrics.contains(&("tunnel_ended", 1.0));
+            of_run.push(metrics);
+            // The later cases of a tunnel that failed have no numbers: the summary counts only the cases that ran.
+            if failed {
+                break;
+            }
+        }
+        runs.push(of_run);
+    }
+    println!("\n{name}: median [min .. max] of the runs of {secs} s");
+    for (index, (case, _)) in cases.iter().enumerate() {
+        print_summary(case, &runs.iter().filter_map(|run| run.get(index)).collect::<Vec<_>>());
+    }
+}
+
+/// The daily mode: Stealth with padding.
+#[test]
+#[ignore = "CPU lab, about 3 min"]
+fn bench_padding() {
+    bench("bench padding", true);
+}
+
+#[test]
+#[ignore = "CPU lab, about 3 min"]
+fn bench_no_padding() {
+    bench("bench no padding", false);
+}

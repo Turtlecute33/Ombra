@@ -163,3 +163,8 @@ ring = "0.17.14"
 
 [features]
 gui = ["dep:gtk4", "dep:libadwaita", "dep:webkit6"]
+
+# quinn-proto 0.11.19 from crates.io with the Ombra patches Q1.. (rust/UPSTREAM.md, "quinn-proto"). To see the
+# patches: diff -r <cargo registry>/quinn-proto-0.11.19/src ../quinn-proto/src
+[patch.crates-io]
+quinn-proto = { path = "../quinn-proto" }

@@ -640,11 +640,14 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// Ombra patch Q2: see [`Self::second_packet_waits`]
+    local_threshold: bool,
 }
 
 impl PendingAcks {
     fn new() -> Self {
         Self {
+            local_threshold: false,
             immediate_ack_required: false,
             ack_eliciting_since_last_ack_sent: 0,
             non_ack_eliciting_since_last_ack_sent: 0,
@@ -658,7 +661,20 @@ impl PendingAcks {
         }
     }
 
+    /// Ombra patch Q2: the threshold of this endpoint's own configuration
+    pub(super) fn set_local_ack_eliciting_threshold(&mut self, threshold: u64) {
+        self.ack_eliciting_threshold = threshold;
+        self.local_threshold = threshold > 1;
+    }
+
+    /// Ombra patch Q2: whether the second ack-eliciting packet since the last ACK just came and waits for more
+    /// packets because of this endpoint's own threshold (larger than the default, and not a request of the peer)
+    pub(super) fn second_packet_waits(&self) -> bool {
+        self.local_threshold && self.ack_eliciting_since_last_ack_sent == 2 && !self.can_send()
+    }
+
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
+        self.local_threshold = false;
         self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
         self.reordering_threshold = frame.reordering_threshold.into_inner();
     }

@@ -219,6 +219,8 @@ impl TunnelState {
         // network is not part of it, because the TUN does not depend on it. Any other change sets the dummy again.
         let mut kept_for: Option<TargetState> = None;
         let tun_target = |target: &TargetState| TargetState { network_interface: None, ..target.clone() };
+        // Until when a live tunnel waits for the next network (Ombra patch P50).
+        let mut network_gap_until: Option<Instant> = None;
 
         loop {
             if let Some(until) = debounce_until.take() {
@@ -249,14 +251,37 @@ impl TunnelState {
                 client_state.rotate_wireguard_key_if_required()
             }
 
-            if disconnect_reason.is_none() {
-                // Ombra patch P4 (D1, D2): a live tunnel follows a change of only the network where it can.
-                follow_network_change(&tunnel_state, &target_state, &client_state).await;
-            }
-
             // A tunnel with the same args that broke or must reconnect for a new network (Handover::Reconnect).
             let connected_with_same_args = matches!(&*tunnel_state.borrow(), TunnelState::Connected { args, relay_transport, .. }
                 if Some(args) == target_state.tunnel_args.as_ref() && *relay_transport == target_state.relay_transport);
+
+            if disconnect_reason.is_none() {
+                // Ombra patch P4 (D1, D2): a live tunnel follows a change of only the network where it can.
+                let moved = follow_network_change(&tunnel_state, &target_state, &client_state).await;
+
+                // Ombra patch P50: a live tunnel waits a short time for the next network. Android often reports the loss
+                // of a network before the next one: a Wi-Fi drop while mobile data must first come up, or a new
+                // association to Wi-Fi. Before, the tunnel closed at that moment, so the next network got a full
+                // connect (a relay race, a new API tunnel, the handshakes) and often another exit address, which ends
+                // the connections of the apps. A network that comes in the wait gets the move above, which takes about
+                // one round trip. Nothing reads the tunnel in the wait, so the liveness check cannot end it.
+                if connected_with_same_args && target_state.network_interface.is_none() {
+                    let until = *network_gap_until.get_or_insert_with(|| Instant::now() + NETWORK_GAP);
+                    if poll_until_change(&mut client_state_watch, &target_state, sleep_until(until))
+                        .await
+                        .is_none()
+                    {
+                        continue;
+                    }
+                } else if network_gap_until.is_some() && !moved && tunnel_state.borrow().matches_target(&target_state) {
+                    // The same network is back. Packets that were sent in the wait made probes with no answer.
+                    if let Some(conn) = tunnel_state.borrow().get_conn() {
+                        conn.wake();
+                    }
+                }
+            }
+            network_gap_until = None;
+
             if connected_with_same_args {
                 // Only a TUN for this target stays (Ombra patch P33): a change that came with the failure of the tunnel,
                 // such as LAN access off, must reach the OS before the reconnect ends.
@@ -554,18 +579,18 @@ impl TunnelState {
 
 /// When the target differs from the connected tunnel only in the network interface, the tunnel moves to the new network
 /// or keeps going (`Handover`), and then matches the target. Otherwise, or when the move fails, nothing changes, so the
-/// caller connects again.
-async fn follow_network_change(tunnel_state: &Sender<TunnelState>, target: &TargetState, client_state: &ClientStateHandle) {
+/// caller connects again. Returns true when the tunnel moved to a new socket.
+async fn follow_network_change(tunnel_state: &Sender<TunnelState>, target: &TargetState, client_state: &ClientStateHandle) -> bool {
     let (conn, old_interface) = match &*tunnel_state.borrow() {
         TunnelState::Connected { args, network_interface, relay_transport, conn, .. }
             if Some(args) == target.tunnel_args.as_ref() && *relay_transport == target.relay_transport =>
         {
             (conn.clone(), network_interface.clone())
         }
-        _ => return,
+        _ => return false,
     };
     let Some(new_interface) = target.network_interface.as_ref().filter(|new| **new != old_interface) else {
-        return;
+        return false;
     };
     let force_small_mtu = matches!(target.relay_transport, RelayTransport::Quic { force_small_mtu: true, .. });
     let new_mtu = client_state.quic_mtu_choices(force_small_mtu);
@@ -580,17 +605,23 @@ async fn follow_network_change(tunnel_state: &Sender<TunnelState>, target: &Targ
                     ?error,
                     "failed to move the tunnel to the new network, reconnecting"
                 );
-                return;
+                return false;
             }
         }
-        Handover::Reconnect => return,
+        Handover::Reconnect => return false,
     }
     tunnel_state.send_modify(|tunnel_state| {
         if let TunnelState::Connected { network_interface, .. } = tunnel_state {
             *network_interface = new_interface.clone();
         }
     });
+    handover == Handover::Rebind
 }
+
+/// How long a live tunnel waits for the next network after the loss of its network (Ombra patch P50). Meant to be
+/// longer than mobile data needs to come up after a Wi-Fi drop (not measured yet), and short for a UI that still
+/// shows the tunnel as connected. The time counts only while the phone is awake.
+const NETWORK_GAP: Duration = Duration::from_secs(5);
 
 /// Ends the wait between failed connects (Ombra patch P9).
 static RETRY_CONNECT_NOW: Notify = Notify::const_new();
@@ -895,6 +926,47 @@ mod tests {
         assert!(same_conn, "the tunnel connected again");
         assert_eq!(setup.api.tunnel_ids("POST").len(), 1);
         assert!(setup.api.deleted_tunnel_ids().is_empty());
+    }
+
+    /// Ombra patch P50: a short time without a network does not end the tunnel. The next network gets the same
+    /// connection and the same API tunnel. The test failed before the patch: the tunnel connected again.
+    #[tokio::test]
+    async fn a_tunnel_lives_through_a_short_time_without_a_network() {
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let mut tunnel_state = TunnelState::new(setup.client_state.clone(), Arc::new(RecordingOs::default()));
+        connect_speed_tunnel(&setup, &mut tunnel_state).await;
+        let conn = tunnel_state.borrow().get_conn().unwrap();
+
+        setup.client_state.set_network_interface(None);
+        sleep(Duration::from_millis(500)).await;
+        assert!(tunnel_state.borrow().get_conn().is_some(), "the tunnel closed at once");
+        setup.client_state.set_network_interface(Some(loopback(2)));
+        let on_new_network =
+            |state: &TunnelState| matches!(state, TunnelState::Connected { network_interface, .. } if network_interface.network_handle == 2);
+        timeout(Duration::from_secs(5), tunnel_state.wait_for(on_new_network))
+            .await
+            .unwrap()
+            .unwrap();
+        // Longer than a tunnel without an answer to the probe after the move lives.
+        sleep(Duration::from_secs(3)).await;
+        let same_conn = tunnel_state.borrow().get_conn().is_some_and(|current| Arc::ptr_eq(&current, &conn));
+        assert!(same_conn, "the tunnel connected again");
+        assert_eq!(setup.api.tunnel_ids("POST").len(), 1);
+    }
+
+    /// Ombra patch P50: without a new network the tunnel closes when the wait is over, as before.
+    #[tokio::test]
+    async fn a_tunnel_without_a_network_closes_after_the_wait() {
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let mut tunnel_state = TunnelState::new(setup.client_state.clone(), Arc::new(RecordingOs::default()));
+        connect_speed_tunnel(&setup, &mut tunnel_state).await;
+
+        setup.client_state.set_network_interface(None);
+        let no_internet = |state: &TunnelState| matches!(state, TunnelState::Connecting { connect_error: Some(_), .. });
+        timeout(NETWORK_GAP + Duration::from_secs(3), tunnel_state.wait_for(no_internet))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Ombra patch P4 (D2): when the relay ignores the new address, a new API tunnel replaces the old one within a few

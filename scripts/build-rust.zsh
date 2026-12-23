@@ -97,6 +97,8 @@ remap=(
   --remap-path-prefix=$CARGO_HOME_DIR/registry/src=/cargo/registry
   --remap-path-prefix=$CARGO_HOME_DIR/git/checkouts=/cargo/git
   --remap-path-prefix=$RUSTLIB_DIR=/ombra/obscura-core
+  # The patched copy of quinn-proto next to the crate (rust/UPSTREAM.md, "quinn-proto").
+  --remap-path-prefix=${RUSTLIB_DIR:h}/quinn-proto=/ombra/quinn-proto
 )
 
 # --- Build -------------------------------------------------------------------------------------------

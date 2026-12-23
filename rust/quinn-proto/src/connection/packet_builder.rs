@@ -218,7 +218,14 @@ impl PacketBuilder {
             None => return,
         };
 
-        let size = match padded || ack_eliciting {
+        // Ombra patch Q1 (rust/UPSTREAM.md). With `pad_to_mtu`, a 1-RTT packet that holds only an ACK is padded too.
+        // A packet that is not ack-eliciting does not cause an ACK: the peer covers it only in the next ACK that it
+        // sends for another reason. When such packets counted as in flight, the ACKs of a download filled the
+        // congestion window, and with no ack-eliciting packet in flight no timer ended the wait: the connection
+        // sent nothing more. They also took the window and the pacing tokens of the
+        // data packets. So this padding does not put a packet in flight, as a packet with only an ACK and no padding.
+        let padding_counts = padded && !(space_id == SpaceId::Data && conn.config.pad_to_mtu);
+        let size = match padding_counts || ack_eliciting {
             true => size as u16,
             false => 0,
         };

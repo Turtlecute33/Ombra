@@ -103,6 +103,13 @@ impl RelayTransport {
 
 type RaceResult = (Result<(QuicWgConnHandshaking, Duration), QuicWgConnectError>, OneRelay, u16);
 
+/// How long a race waits when no relay answers (Ombra patch P51). quinn sends the first packet of a handshake again
+/// after about 1, 3, 7 and 15 s, and the race without the MTU floor starts 2 s later: after second 17 nothing more
+/// goes out. Upstream waited until second 30. A path that worked again in that time without a network change from
+/// Android (for example after a train tunnel) got no packet for up to 13 s, also after a wake, which starts the
+/// next race only when this one ends. A network change already ended the race at once.
+const RACE_WITHOUT_ANSWER: Duration = Duration::from_secs(20);
+
 pub struct RelayHandshakeRace {
     tasks: JoinSet<RaceResult>,
     /// The same race without the MTU floor, started when no relay answered the floor race in time (Ombra patch P4, B1
@@ -171,7 +178,7 @@ impl RelayHandshakeRace {
     /// floor race, so when no relay answers it within 2 s, the same relays race again without the floor (guard 1).
     pub async fn select(mut self) -> Result<(OneRelay, QuicWgConnHandshaking), RelaySelectionError> {
         let start = Instant::now();
-        let mut deadline = start + Duration::from_secs(30);
+        let mut deadline = start + RACE_WITHOUT_ANSWER;
 
         let mut relays_connected_successfully = BTreeSet::new();
         let mut best_candidate = None;

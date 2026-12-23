@@ -39,6 +39,9 @@ Tags: [V] = measured in the lab or read in code. [H] = hypothesis, not verified.
 - Options: a quinn-proto patch with a local ACK threshold (a vendored crate: owner decision), or a relay that sends
   ACK_FREQUENCY. VERIFY on the phone: a download on mobile data with padding on and off; quinn stats
   `frame_rx.ack_frequency` tell if the real relay sends ACK_FREQUENCY.
+- 2026-12-23: done as quinn-proto patch Q2 with a threshold of 10 (P52, `lab-2026-12.md`). The download model of this
+  lab counts each lost request as lost data, which a TCP flow does not do, so the 34 and 62.5 Mbit/s above are too
+  low as numbers; the uplink use is valid.
 
 ### LAB-2 [V] The BBR copy fills deep buffers
 
@@ -79,3 +82,7 @@ A dead tunnel connects again with waits of 0, 1, 3, 7, 15, then 29 s, and each r
 answers (`tunnel_state.rs` `connect_retry_delay`, `relay_selection.rs`). After a long outage without a network change
 (for example in a train tunnel), the tunnel can come back 15 to 45 s after the network. A screen-on wake retries at once.
 VERIFY on the phone: the time from the end of an outage to the first packet, with the screen off.
+
+2026-12-23: a race without an answer now ends after 20 s (P51), because quinn sends nothing after second 17. A wake
+ends only the wait between two races, not a race that runs. Still open: the wait of up to 29 s between the races, and
+the full race for each try (`lab-2026-12.md`, open items).

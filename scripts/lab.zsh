@@ -1,0 +1,203 @@
+#!/bin/zsh
+# Runs the labs of the Rust core (rust/obscura-core/src/lab.rs: emulated links; lab/bench.rs: CPU cost and packet
+# delay on the loopback interface) and compares two builds. The labs are ignored tests of the core, so nothing of
+# them is in the app. Never downloads: the toolchain and the crates must be there (cargo fetch --locked).
+#
+#   scripts/lab.zsh run [-d] <test filter>                 one build: the working tree
+#   scripts/lab.zsh ab [-d] <git ref> <rounds> <filter>... two builds in turn (ref, tree, tree, ref, ...), then compare
+#   scripts/lab.zsh compare <base file> <new file>         the table for two files of lab output
+#
+# -d: on the Android device of ANDROID_SERIAL (a phone, or an emulator of the same ABI) in place of this Mac: the real
+#     CPU and the Linux UDP path (GSO, GRO), no radio and no real relay. The test binary goes to /data/local/tmp, runs
+#     with adb shell and is removed at the end. The script installs nothing and does not touch the app or its data.
+# ab: the ref is built in a temporary worktree with the lab files of the working tree, so that both sides are measured
+#     in the same way. This fails when the ref does not have the functions that the lab files call.
+# compare: for each case, phase and number, the median and the range of each side and the change of the median.
+#     "clear": 5 or more runs on each side and the two ranges do not overlap (by chance in less than 1 of 100
+#     comparisons of equal builds). Any other change can be noise. tunnel_ended counts the runs whose tunnel failed.
+#
+# The filter is a test name such as lab::bench::bench_padding or lab::lab_slow_uplink. LAB_REPEATS, LAB_SECS, LAB_CASES,
+# LAB_SEED and LAB_CLIENT_CPU go to the tests (see the two source files). LAB_COOL=<s> waits between the
+# runs on a device, so that it cools. The numbers are estimates for one machine.
+set -euo pipefail
+
+readonly REPO_DIR=${0:A:h:h}
+readonly CRATE=rust/obscura-core
+# Not the target dir of scripts/build-rust.zsh: other rustflags there would build each crate again at each switch.
+readonly TARGET_ROOT=$REPO_DIR/build/lab-target
+readonly DEVICE_DIR=/data/local/tmp/ombra-lab
+readonly NDK_VERSION=${NDK_VERSION:-28.0.13004108}
+readonly SDK_DIR=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
+readonly -a LAB_FILES=(src/lab.rs src/lab src/test_relay.rs)
+readonly -a LAB_ENV=(LAB_REPEATS LAB_SECS LAB_CASES LAB_SEED LAB_CLIENT_CPU LAB_LOG LAB_RELAY_BBR)
+
+die() { print -u2 -- "error: $*"; exit 1 }
+
+# Removes the worktree of an A/B and the test binaries on the device. Also after Ctrl-C, which skips an EXIT trap.
+cleanup() {
+  if [[ -n ${work:-} ]]; then
+    git -C $REPO_DIR worktree remove --force $work/base 2>/dev/null || true
+    rm -rf $work
+  fi
+  if (( device )); then adb shell "rm -rf $DEVICE_DIR" || true; fi
+}
+usage() { sed -n '2,21p' $0 | cut -c3-; exit 2 }
+
+# Builds the test binary of the crate in $1 into the target dir $2 and prints its path. $3: 1 for Android.
+build() {
+  local tree=$1 target=$2 device=$3 exe
+  local -a cargo=(cargo test)
+  if (( device )); then
+    export ANDROID_NDK_HOME=$SDK_DIR/ndk/$NDK_VERSION
+    [[ -d $ANDROID_NDK_HOME ]] || die "NDK $NDK_VERSION missing"
+    cargo=(cargo ndk -t arm64-v8a -P 35 test)
+  fi
+  # rust-toolchain.toml and .cargo/config.toml are read from the working dir. rustup must not install a toolchain.
+  (cd $tree/$CRATE && RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR=$target $cargo --release --lib --no-run --frozen) &>$target.log \
+    || { tail -30 $target.log >&2; die "the build of $tree failed (log: $target.log)" }
+  # The newest test binary: cargo-ndk does not pass on the JSON messages of cargo that name it.
+  setopt local_options extended_glob
+  local deps=$target/release/deps
+  (( device )) && deps=$target/aarch64-linux-android/release/deps
+  local -a found=($deps/obscuravpn_client-[0-9a-f]##(N.*om[1]))
+  (( $#found )) || die "no test binary in $target"
+  exe=$found[1]
+  if (( device )); then
+    # Without the debug sections the push is small; the symbol table stays for simpleperf.
+    local -a strip=($ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-strip(N))
+    $strip[1] --strip-debug -o $exe.lab $exe
+    exe=$exe.lab
+  fi
+  print -- $exe
+}
+
+# Runs the test filter $3 of the binary $1 (on the device: the pushed name $1), and appends the output to $2.
+run() {
+  local exe=$1 out=$2 filter=$3 device=$4 name
+  local -a env=()
+  for name in $LAB_ENV; do [[ -n ${(P)name:-} ]] && env+=("$name=${(P)name}"); done
+  local -a args=($filter --exact --ignored --nocapture --test-threads=1)
+  if (( device )); then
+    print -- "# battery $(adb shell dumpsys battery | sed -n 's/ *temperature: //p') (0.1 C), $(adb shell dumpsys thermalservice 2>/dev/null | grep -m1 'Thermal Status')" | tee -a $out
+    adb shell "cd $DEVICE_DIR && TMPDIR=$DEVICE_DIR $env ./$exe $args" 2>&1 | tee -a $out
+    sleep ${LAB_COOL:-0}
+  else
+    env $env $exe $args 2>&1 | tee -a $out
+  fi
+}
+
+push() {
+  [[ -n ${ANDROID_SERIAL:-} ]] || die "set ANDROID_SERIAL to the device (adb devices)"
+  adb shell "mkdir -p $DEVICE_DIR"
+  adb push $1 $DEVICE_DIR/$2 >/dev/null
+  adb shell "chmod 755 $DEVICE_DIR/$2"
+}
+
+compare() {
+  awk -v base=$1 '
+    function sorted(side, key,    i, j, t) {
+      for (i = 1; i <= n[side, key]; i++) s[i] = v[side, key, i]
+      for (i = 2; i <= n[side, key]; i++) for (j = i; j > 1 && s[j - 1] > s[j]; j--) { t = s[j]; s[j] = s[j - 1]; s[j - 1] = t }
+      return n[side, key]
+    }
+    function stats(side, key,    m) {
+      m = sorted(side, key)
+      med[side] = (s[int((m + 1) / 2)] + s[int(m / 2) + 1]) / 2; lo[side] = s[1]; hi[side] = s[m]
+    }
+    # The test harness prints the name of the test in front of the first line of a test.
+    { sub(/^test .* \.\.\. LAB /, "LAB ") }
+    /^LAB / {
+      side = (FILENAME == base) ? 1 : 2
+      # The numbers of a run whose tunnel failed mean nothing: only the failure counts.
+      failed = / tunnel_ended=1/
+      for (i = 2; i <= NF; i++) {
+        split($i, kv, "=")
+        if (kv[1] == "case") c = kv[2]; else if (kv[1] == "phase") p = kv[2]
+        else if (kv[1] != "run" && kv[2] != "NaN" && (!failed || kv[1] == "tunnel_ended")) {
+          key = c " / " p SUBSEP kv[1]
+          v[side, key, ++n[side, key]] = kv[2] + 0
+          if (!(key in seen)) { seen[key] = 1; order[++count] = key }
+        }
+      }
+    }
+    END {
+      for (k = 1; k <= count; k++) {
+        key = order[k]; split(key, part, SUBSEP)
+        if (!n[1, key] || !n[2, key]) continue
+        stats(1, key); stats(2, key)
+        if (part[2] == "tunnel_ended") { sum[1] = sum[2] = 0
+          for (side = 1; side <= 2; side++) for (i = 1; i <= n[side, key]; i++) sum[side] += v[side, key, i] }
+        if (med[1] == 0 && med[2] == 0 && !(part[2] == "tunnel_ended" && sum[1] + sum[2] > 0)) continue
+        if (part[1] != group) { group = part[1]; printf "\n%s\n", group }
+        change = med[1] ? sprintf("%+.1f %%", (med[2] - med[1]) * 100 / med[1]) : "-"
+        clear = (n[1, key] >= 5 && n[2, key] >= 5 && (lo[2] > hi[1] || hi[2] < lo[1])) ? "clear" : ""
+        if (part[2] == "tunnel_ended") { printf "  %-20s %d of %d runs  ->  %d of %d runs\n", part[2], sum[1], n[1, key], sum[2], n[2, key]; continue }
+        printf "  %-20s %11.2f [%.2f .. %.2f] n=%d  ->  %11.2f [%.2f .. %.2f] n=%d  %9s  %s\n", part[2], med[1], lo[1], hi[1], n[1, key], med[2], lo[2], hi[2], n[2, key], change, clear
+      }
+    }' $1 $2
+}
+
+(( $# )) || usage
+readonly command=$1; shift
+device=0
+if [[ ${1:-} == -d ]]; then device=1; shift; fi
+readonly side=${${device:#0}:+device}
+mkdir -p $TARGET_ROOT
+
+case $command in
+  run)
+    (( $# == 1 )) || usage
+    exe=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device)
+    if (( device )); then
+      trap cleanup EXIT; trap 'cleanup; exit 130' INT TERM HUP
+      push $exe new; exe=new
+    fi
+    run $exe /dev/null $1 $device
+    ;;
+  ab)
+    (( $# >= 3 )) || usage
+    readonly ref=$1 rounds=$2
+    readonly -a filters=(${@:3})
+    readonly work=$(mktemp -d)
+    trap cleanup EXIT; trap 'cleanup; exit 130' INT TERM HUP
+    git -C $REPO_DIR worktree add --quiet --detach $work/base $ref
+    for file in $LAB_FILES; do
+      rm -rf $work/base/$CRATE/$file
+      cp -R $REPO_DIR/$CRATE/$file $work/base/$CRATE/$file
+    done
+    # lab/bench.rs uses the TUN code of the app on Android.
+    sed -i '' 's/^mod tunnel;$/pub(crate) mod tunnel;/' $work/base/$CRATE/src/android/mod.rs
+    print -u2 -- "==> build $ref"
+    base=$(build $work/base $TARGET_ROOT/base-${side:-host} $device)
+    print -u2 -- "==> build the working tree"
+    new=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device)
+    if (( device )); then
+      push $base base; push $new new
+      base=base new=new
+    fi
+    readonly out=$TARGET_ROOT/ab-$(date +%Y%m%d-%H%M%S)
+    mkdir -p $out
+    # The order changes in each round, so that heat and other drift do not always hit the same side.
+    for round in {1..$rounds}; do
+      for filter in $filters; do
+        for turn in 1 2; do
+          if (( (round + turn) % 2 == 0 )); then
+            print -u2 -- "==> round $round of $rounds, $filter: $ref"
+            run $base $out/base.txt $filter $device >/dev/null
+          else
+            print -u2 -- "==> round $round of $rounds, $filter: working tree"
+            run $new $out/new.txt $filter $device >/dev/null
+          fi
+        done
+      done
+    done
+    print -- "base = $ref, new = the working tree, $rounds rounds of $filters${side:+ on $ANDROID_SERIAL}"
+    compare $out/base.txt $out/new.txt
+    print -- "\nraw output: $out"
+    ;;
+  compare)
+    (( $# == 2 )) || usage
+    compare $1 $2
+    ;;
+  *) usage ;;
+esac

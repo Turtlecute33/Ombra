@@ -31,7 +31,7 @@ use std::io;
 use std::iter::once;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -54,6 +54,8 @@ pub struct TestRelay {
     tcp_tls_counts: Arc<TcpTlsCounts>,
     /// The next answers of the QUIC exit that the path loses.
     lost_quic_answers: Arc<AtomicUsize>,
+    /// The bytes of the IP packets that the QUIC exit got from the client.
+    pub exit_rx_bytes: Arc<AtomicU64>,
     _servers: [AbortOnDrop; 3],
 }
 
@@ -90,6 +92,11 @@ impl TestRelay {
         // Full-size answers of the exit fit one datagram from the start, as they do from a relay.
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.initial_mtu(DEFAULT_UDP_PAYLOAD_SIZE);
+        // The congestion control of the real relay is not known. `LAB_RELAY_BBR=1` gives the test relay quinn's BBR in
+        // place of quinn's default (Cubic), to see that a result does not depend on the default.
+        if std::env::var("LAB_RELAY_BBR").is_ok_and(|value| value == "1") {
+            transport_config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
         // As the client: quinn's default of 30 s ends an idle tunnel before its idle probe (55 s).
         transport_config.max_idle_timeout(Some(QUIC_IDLE_TIMEOUT.try_into().unwrap()));
         server_config.transport_config(Arc::new(transport_config));
@@ -101,12 +108,14 @@ impl TestRelay {
         let new_exit = move || Tunn::new(StaticSecret::from(exit_secret_key), client_public_key, None, None, rand::random(), None).unwrap();
         let lost_quic_answers = Arc::new(AtomicUsize::new(0));
         let lost = lost_quic_answers.clone();
+        let exit_rx_bytes = Arc::new(AtomicU64::new(0));
+        let received = exit_rx_bytes.clone();
         let quic_server = AbortOnDrop::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let (exit, lost) = (new_exit(), lost.clone());
+                let (exit, lost, received) = (new_exit(), lost.clone(), received.clone());
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
-                    tokio::spawn(serve_exit(connection.clone(), exit, lost));
+                    tokio::spawn(serve_exit(connection.clone(), exit, lost, received));
                     let _ = serve_control_stream(&connection).await;
                     connection.closed().await;
                 });
@@ -142,6 +151,7 @@ impl TestRelay {
             exit_public_key,
             tcp_tls_counts,
             lost_quic_answers,
+            exit_rx_bytes,
             _servers: [quic_server, tcp_tls_server, udp_server],
         }
     }
@@ -197,15 +207,18 @@ async fn serve_control_stream(connection: &quinn::Connection) -> io::Result<()> 
 
 /// The exit behind the QUIC server. It drops the first `lost` answers. As a relay, it splits an answer that does not fit
 /// one datagram, for example after quinn lowered the MTU on loss.
-async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>) {
+async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>, received: Arc<AtomicU64>) {
     let mut fragments = WgFragmentBuffer::new(NonZeroU32::new(1000).unwrap(), 1540);
     let mut fragmenter = WgMessageFragmenter::default();
+    let mut buffers = ExitBuffers::default();
     while let Ok(datagram) = connection.read_datagram().await {
         let wg_message = match fragments.reassemble(datagram) {
             ReassembleResult::NotFragmented(wg_message) | ReassembleResult::Reassembled(wg_message) => wg_message,
             ReassembleResult::UnmatchedFragment { .. } => continue,
         };
-        for answer in exit_answers(&mut exit, &wg_message) {
+        let answers = exit_answers(&mut exit, &wg_message, &mut buffers);
+        received.store(buffers.ip_rx_bytes, Ordering::Relaxed);
+        for answer in answers {
             if lost.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
                 let max_size = connection
                     .max_datagram_size()
@@ -224,8 +237,9 @@ async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<Ato
 /// follows a roaming client.
 async fn serve_udp_exit(socket: UdpSocket, mut exit: Tunn) {
     let mut buffer = vec![0u8; usize::from(u16::MAX)];
+    let mut buffers = ExitBuffers::default();
     while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
-        for answer in exit_answers(&mut exit, &buffer[..len]) {
+        for answer in exit_answers(&mut exit, &buffer[..len], &mut buffers) {
             let _ = socket.send_to(&answer, from).await;
         }
     }
@@ -239,6 +253,7 @@ async fn serve_tcp_tls(stream: tokio_rustls::server::TlsStream<TcpStream>, mut e
     read.read_exact(&mut protocol_identifier).await?;
     write.write_all(&protocol_identifier).await?;
     write.flush().await?;
+    let mut buffers = ExitBuffers::default();
     loop {
         let (code, context_id, arg) = recv_client_message(&mut read).await?;
         if context_id.relay_initiated() {
@@ -246,7 +261,7 @@ async fn serve_tcp_tls(stream: tokio_rustls::server::TlsStream<TcpStream>, mut e
                 counts.oks.fetch_add(1, Ordering::Relaxed);
             }
         } else if let Some(RelayOpCode::WireGuard) = RelayOpCode::from_bytes(code) {
-            for answer in exit_answers(&mut exit, &arg) {
+            for answer in exit_answers(&mut exit, &arg, &mut buffers) {
                 counts.relay_ops.fetch_add(1, Ordering::Relaxed);
                 send_message(
                     &mut write,
@@ -274,26 +289,40 @@ async fn recv_client_message(read: &mut (impl AsyncRead + Unpin)) -> io::Result<
     Ok((code, header.context_id, arg))
 }
 
+/// The work buffers of one exit, and the bytes of the IP packets that it got. One allocation for the life of the exit:
+/// a new buffer of 64 KiB for each message made the exit slower than the client that the labs measure.
+struct ExitBuffers {
+    message: Vec<u8>,
+    reply: Vec<u8>,
+    ip_rx_bytes: u64,
+}
+
+impl Default for ExitBuffers {
+    fn default() -> Self {
+        Self { message: vec![0u8; usize::from(u16::MAX)], reply: vec![0u8; usize::from(u16::MAX)], ip_rx_bytes: 0 }
+    }
+}
+
 /// The WireGuard messages with which the exit answers `wg_message`: handshake messages and the replies to pings. Other
 /// packets are dropped.
-fn exit_answers(exit: &mut Tunn, wg_message: &[u8]) -> Vec<Bytes> {
-    let mut buffer = vec![0u8; usize::from(u16::MAX)];
+fn exit_answers(exit: &mut Tunn, wg_message: &[u8], buffers: &mut ExitBuffers) -> Vec<Bytes> {
+    let ExitBuffers { message, reply, ip_rx_bytes } = buffers;
     // As the timer tick of a real peer: among other things, it resets the handshake rate limit once per second.
-    let _ = exit.update_timers(&mut buffer);
+    let _ = exit.update_timers(message);
     let mut answers = Vec::new();
     let mut input = wg_message;
     loop {
-        match exit.decapsulate(None, input, &mut buffer) {
+        match exit.decapsulate(None, input, message) {
             TunnResult::WriteToNetwork(answer) => {
                 answers.push(Bytes::copy_from_slice(answer));
                 input = &[];
             }
             TunnResult::WriteToTunnelV4(packet, _) => {
-                let mut reply_buffer = vec![0u8; usize::from(u16::MAX)];
-                if let Some(reply) = echo_reply(packet)
-                    && let TunnResult::WriteToNetwork(wg_reply) = exit.encapsulate(&reply, &mut reply_buffer)
-                {
-                    answers.push(Bytes::copy_from_slice(wg_reply));
+                *ip_rx_bytes += u64::try_from(packet.len()).unwrap();
+                for echo in echo_replies(packet) {
+                    if let TunnResult::WriteToNetwork(wg_reply) = exit.encapsulate(&echo, reply) {
+                        answers.push(Bytes::copy_from_slice(wg_reply));
+                    }
                 }
                 return answers;
             }
@@ -315,30 +344,92 @@ pub fn echo_request(seq: u16, size: usize) -> Vec<u8> {
 pub const DOWNLOAD_MARKER: &[u8] = b"DOWNLOAD";
 /// The payload start of an echo request whose reply has no payload, as the ACK of a TCP upload (`lab.rs`).
 pub const UPLOAD_MARKER: &[u8] = b"UPLOAD";
+/// The payload start of an echo request with many replies of 1280 bytes, each with the next sequence number. The two
+/// bytes after the marker are the number of replies: 2 is a download with one TCP ACK for two segments
+/// (`lab/bench.rs`), a large number is a stream that needs no packet from the client (`lab.rs`).
+pub const BURST_MARKER: &[u8] = b"BURST";
+/// The payload start of an echo request with no reply: the first of two upload segments that share one TCP ACK
+/// (`lab/bench.rs`).
+pub const SILENT_MARKER: &[u8] = b"SILENT";
 
 /// The answer to an ICMP echo request, or `None` for other packets. The reply has the payload of the request, except for
-/// a [`DOWNLOAD_MARKER`] or an [`UPLOAD_MARKER`] request.
+/// the requests with a marker.
 pub fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
-    let ip = SlicedPacket::from_ip(request).ok()?;
-    let Some(etherparse::NetSlice::Ipv4(ipv4)) = ip.net else { return None };
-    let Some(TransportSlice::Icmpv4(icmp)) = ip.transport else { return None };
+    echo_replies(request).into_iter().next()
+}
+
+/// The answers to an ICMP echo request: one reply with the payload of the request, or what the marker at the start of
+/// the payload asks for. No answer for other packets.
+pub fn echo_replies(request: &[u8]) -> Vec<Vec<u8>> {
+    const FULL_SIZE: &[u8] = &[0u8; 1280 - 28];
+    let Ok(ip) = SlicedPacket::from_ip(request) else { return Vec::new() };
+    let (Some(etherparse::NetSlice::Ipv4(ipv4)), Some(TransportSlice::Icmpv4(icmp))) = (ip.net, ip.transport) else {
+        return Vec::new();
+    };
     let Icmpv4Type::EchoRequest(IcmpEchoHeader { id, seq }) = icmp.icmp_type() else {
-        return None;
+        return Vec::new();
+    };
+    let (count, payload) = match icmp.payload() {
+        payload if payload.starts_with(SILENT_MARKER) => (0, FULL_SIZE),
+        [b'B', b'U', b'R', b'S', b'T', high, low, ..] => (u16::from_be_bytes([*high, *low]), FULL_SIZE),
+        payload if payload.starts_with(DOWNLOAD_MARKER) => (1, FULL_SIZE),
+        payload if payload.starts_with(UPLOAD_MARKER) => (1, &[][..]),
+        payload => (1, payload),
     };
     let header = ipv4.header();
-    let mut reply = Vec::new();
-    PacketBuilder::ipv4(header.destination(), header.source(), 64)
-        .icmpv4_echo_reply(id, seq)
-        .write(
-            &mut reply,
-            match icmp.payload() {
-                payload if payload.starts_with(DOWNLOAD_MARKER) => &[0u8; 1280 - 28],
-                payload if payload.starts_with(UPLOAD_MARKER) => &[],
-                payload => payload,
-            },
-        )
-        .ok()?;
-    Some(reply)
+    let reply = |nth: u16| {
+        let mut reply = Vec::new();
+        PacketBuilder::ipv4(header.destination(), header.source(), 64)
+            .icmpv4_echo_reply(id, seq.wrapping_add(nth))
+            .write(&mut reply, payload)
+            .ok()?;
+        Some(reply)
+    };
+    (0..count).filter_map(reply).collect()
+}
+
+/// A QUIC server without the relay protocol, to test quinn alone. A datagram that starts with `B` and a big-endian
+/// `u16` gets that number of 1200-byte datagrams as its answer; each other datagram comes back as it is.
+pub struct BurstServer {
+    pub addr: SocketAddr,
+    pub cert: CertificateDer<'static>,
+    _server: AbortOnDrop,
+}
+
+impl BurstServer {
+    pub fn spawn() -> Self {
+        let (cert, key) = self_signed_certificate();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.initial_mtu(DEFAULT_UDP_PAYLOAD_SIZE);
+        server_config.transport_config(Arc::new(transport_config));
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = quinn::Endpoint::new(EndpointConfig::default(), Some(server_config), socket, quinn::default_runtime().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server = AbortOnDrop::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else { return };
+                    while let Ok(datagram) = connection.read_datagram().await {
+                        match datagram[..] {
+                            [b'B', high, low, ..] => (0..u16::from_be_bytes([high, low])).for_each(|_| {
+                                let _ = connection.send_datagram(Bytes::from_static(&[0u8; 1200]));
+                            }),
+                            _ => drop(connection.send_datagram(datagram)),
+                        }
+                    }
+                });
+            }
+        });
+        Self { addr, cert, _server: server }
+    }
 }
 
 struct EightByteConnectionIds;
@@ -398,6 +489,18 @@ impl LossyPath {
             client == Some(from)
         };
         Self::spawn(upstream, keep_uplink, |_| true)
+    }
+
+    /// Forwards in both directions only while the returned switch is true: a path that dies and comes back.
+    pub fn with_switch(upstream: SocketAddr) -> (Self, Arc<AtomicBool>) {
+        let open = Arc::new(AtomicBool::new(true));
+        let (uplink, downlink) = (open.clone(), open.clone());
+        let path = Self::spawn(
+            upstream,
+            move |_, _| uplink.load(Ordering::Relaxed),
+            move |_| downlink.load(Ordering::Relaxed),
+        );
+        (path, open)
     }
 
     /// Forwards the datagrams that `keep_uplink` (from the client) and `keep_downlink` (from `upstream`) accept. The

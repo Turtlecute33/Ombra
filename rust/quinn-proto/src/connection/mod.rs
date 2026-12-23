@@ -364,6 +364,11 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        // Ombra patch Q2
+        let ack_threshold = this.config.local_ack_eliciting_threshold;
+        this.spaces[SpaceId::Data]
+            .pending_acks
+            .set_local_ack_eliciting_threshold(ack_threshold);
         if path_validated {
             this.on_path_validated();
         }
@@ -3026,6 +3031,22 @@ impl Connection {
                 .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
             self.next_bundled_ack_time = Some(now);
         }
+        // Ombra patch Q2: with a threshold of its own, this endpoint waits for more packets at most a quarter of
+        // the round-trip time after the second packet (as the ACK decimation of other QUIC stacks). The second
+        // packet is the one that got its ACK at once before, so there are never more ACKs than without the
+        // threshold. A peer whose congestion window is smaller than the threshold gets its ACK soon enough to
+        // grow the window: with the full `max_ack_delay` on a short path, a window-based peer can stay at its
+        // smallest window.
+        if ack_eliciting && space.pending_acks.second_packet_waits() {
+            let soon = now + (self.path.rtt.get() / 4).max(Duration::from_millis(1));
+            if self
+                .timers
+                .get(Timer::MaxAckDelay)
+                .is_none_or(|current| soon < current)
+            {
+                self.timers.set(Timer::MaxAckDelay, soon);
+            }
+        }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
         // on stopped streams. Incoming finishes/resets on open streams are not handled here as they
@@ -3106,6 +3127,13 @@ impl Connection {
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+        // Ombra patch Q3 (rust/UPSTREAM.md): the PING goes out at once, as a loss probe, and the probe timeout
+        // starts again from its first value. The packets that were sent while the old path was dead are still in
+        // flight, so the congestion window can be full, and the timeout doubled for each of them. The PING then
+        // waited for the next timeout, which can be many seconds away, and the new path looked dead.
+        self.pto_count = 0;
+        let probes = &mut self.spaces[SpaceId::Data].loss_probes;
+        *probes = (*probes).max(1);
     }
 
     /// Switch to a previously unused remote connection ID, if possible

@@ -40,6 +40,7 @@ pub struct TransportConfig {
     pub(crate) min_mtu: u16,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
+    pub(crate) local_ack_eliciting_threshold: u64,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
@@ -237,6 +238,18 @@ impl TransportConfig {
         self
     }
 
+    /// Ombra patch Q2 (rust/UPSTREAM.md). The number of ack-eliciting 1-RTT packets that this endpoint can
+    /// receive without an ACK of its own, until the peer asks for another number with an ACK_FREQUENCY frame.
+    ///
+    /// With the default of 1, an ACK goes out at once after each second packet, in its own packet when no
+    /// data is ready. With a larger number, the ACK waits for the next data packet, for one packet more than this
+    /// number, for a packet out of order, for a quarter of the round-trip time after the second packet (at least
+    /// 1 ms), or for the maximum ACK delay after the first one, whichever comes first.
+    pub fn local_ack_eliciting_threshold(&mut self, value: u64) -> &mut Self {
+        self.local_ack_eliciting_threshold = value;
+        self
+    }
+
     /// Specifies the ACK frequency config (see [`AckFrequencyConfig`] for details)
     ///
     /// The provided configuration will be ignored if the peer does not support the acknowledgement
@@ -386,6 +399,7 @@ impl Default for TransportConfig {
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
+            local_ack_eliciting_threshold: 1,
             ack_frequency_config: None,
 
             persistent_congestion_threshold: 3,
@@ -423,6 +437,7 @@ impl fmt::Debug for TransportConfig {
             min_mtu,
             mtu_discovery_config,
             pad_to_mtu,
+            local_ack_eliciting_threshold,
             ack_frequency_config,
             persistent_congestion_threshold,
             keep_alive_interval,
@@ -452,6 +467,10 @@ impl fmt::Debug for TransportConfig {
             .field("min_mtu", min_mtu)
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
+            .field(
+                "local_ack_eliciting_threshold",
+                local_ack_eliciting_threshold,
+            )
             .field("ack_frequency_config", ack_frequency_config)
             .field(
                 "persistent_congestion_threshold",

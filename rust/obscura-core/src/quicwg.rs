@@ -76,6 +76,9 @@ const CONTROL_STREAM_WINDOW: u32 = 4 * 1024;
 ///
 /// In the boringtun repo they call it at 4Hz, however we have traditionally called it at 1Hz and doesn't seem to have any problems.
 const WG_TIMER_TICK: Duration = Duration::from_secs(1);
+/// The WireGuard timers run before the next packet when their last run is this long ago on the clock that counts
+/// sleep (Ombra patch P47). More than one tick, so that a tick that is a little late does not run two times.
+const WG_TIMERS_OVERDUE: Duration = Duration::from_secs(2);
 /// The most datagrams that one receive batch reads and decrypts.
 const RX_BATCH_SIZE: usize = 64;
 /// The most datagrams that one `recvmmsg` call reads: 32 * 2048 bytes fill one `BytesArena` chunk of 64 KiB.
@@ -247,6 +250,8 @@ struct WgState {
     tx_arena: BytesArena,
     rx_arena: BytesArena,
     next_wg_timers_tick: Instant,
+    /// When the WireGuard timers are overdue: [`WG_TIMERS_OVERDUE`] after their last run (Ombra patch P47).
+    wg_timers_overdue_at: WakeInstant,
     next_liveness_poll: WakeInstant,
     tick_stats: TickStats,
     wg: Tunn,
@@ -258,6 +263,40 @@ struct WgState {
 }
 
 impl WgState {
+    /// Runs the WireGuard timers now when they are overdue, and adds their messages to `wg_messages` (Ombra patch
+    /// P47). The 1 Hz tick is a tokio timer, which stops while the phone sleeps, and WireGuard removes an expired
+    /// session only in its timers. So after a sleep of more than 3 minutes, the packets and the wake probe that were
+    /// sent before the next tick (up to 1 s) used a session that the exit rejects, and were lost. With the timers
+    /// first, WireGuard keeps these packets and starts the handshake at once. A session that the exit makes after a
+    /// sleep also gets the correct time, so the next tick does not remove it.
+    fn run_overdue_wg_timers(&mut self, wg_messages: &mut WgMessages) {
+        let now = WakeInstant::now();
+        if now < self.wg_timers_overdue_at {
+            return;
+        }
+        self.wg_timers_overdue_at = now + WG_TIMERS_OVERDUE;
+        loop {
+            match self.wg.update_timers(&mut self.buffer) {
+                // A handshake initiation or a keepalive: both fit each datagram.
+                TunnResult::WriteToNetwork(wg_message) => {
+                    if let Some(header) = WgControlMessageHeader::parse(wg_message) {
+                        header.log(WgMessageDirection::Sent);
+                    }
+                    wg_messages.push(Bytes::copy_from_slice(wg_message));
+                }
+                // Also `ConnectionExpired` after 9 minutes without a handshake: the next packet starts one.
+                TunnResult::Err(error) => {
+                    rate_limited_log!(
+                        WG_ERROR_LOG_SILENCE,
+                        tracing::warn!(message_id = "Rw5tKc2N", ?error, "wireguard timer error")
+                    );
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Encrypts `packet` for the exit and adds the WireGuard message to `wg_messages`, as two fragments when it does
     /// not fit one QUIC datagram. The message is written into the arena, so it needs no copy (C3).
     fn encapsulate(&mut self, packet: &[u8], max_wg_message_size: Option<u16>, wg_messages: &mut WgMessages) {
@@ -433,6 +472,7 @@ impl QuicWgConn {
             tx_arena: BytesArena::default(),
             rx_arena: BytesArena::default(),
             next_wg_timers_tick: now + WG_TIMER_TICK,
+            wg_timers_overdue_at: WakeInstant::now() + WG_TIMERS_OVERDUE,
             next_liveness_poll: WakeInstant::now(),
             liveness_checker: LivenessChecker::new(LIVENESS_MTU, large_probe_mtu, client_ip_v4, ping_target_ip_v4),
             tick_stats: Default::default(),
@@ -592,6 +632,7 @@ impl QuicWgConn {
         let mut batch_tx_bytes = 0u64;
         {
             let mut wg_state = self.wg_state.lock().unwrap();
+            wg_state.run_overdue_wg_timers(&mut wg_messages);
             if let Some(probe) = wg_state.liveness_checker.sent_traffic() {
                 wg_state.encapsulate(&probe, max_wg_message_size, &mut wg_messages);
             }
@@ -620,6 +661,7 @@ impl QuicWgConn {
         let mut wg_messages = WgMessages::new();
         {
             let mut wg_state = self.wg_state.lock().unwrap();
+            wg_state.run_overdue_wg_timers(&mut wg_messages);
             // quinn reads the old socket until a packet comes on the new one; Speed mode closes it.
             let probe = match rebind {
                 true => Some(wg_state.liveness_checker.rebind(!speed_mode)),
@@ -722,6 +764,7 @@ impl QuicWgConn {
                 }
             }
             wg_state.next_wg_timers_tick = Instant::now() + WG_TIMER_TICK;
+            wg_state.wg_timers_overdue_at = WakeInstant::now() + WG_TIMERS_OVERDUE;
             (mem::take(&mut wg_state.tick_stats), wg_state.next_wg_timers_tick)
         };
         self.log_datapath_stats(tick_stats);
@@ -734,6 +777,7 @@ impl QuicWgConn {
         let mut wg_messages = WgMessages::new();
         let poll = {
             let wg_state = &mut *self.wg_state.lock().unwrap();
+            wg_state.run_overdue_wg_timers(&mut wg_messages);
             let poll = loop {
                 match wg_state.liveness_checker.poll() {
                     crate::liveness::LivenessCheckerPoll::Dead => break Err(QuicWgReceiveError::TunnelDead),
@@ -757,8 +801,10 @@ impl QuicWgConn {
         let mut batch_rx_bytes = 0u64;
         let mut got_pong = false;
         let mut latest_latency = None;
+        let mut timer_messages = WgMessages::new();
         {
             let mut wg_state = self.wg_state.lock().unwrap();
+            wg_state.run_overdue_wg_timers(&mut timer_messages);
             let WgState { buffer, rx_arena, wg, tick_stats, liveness_checker, fragment_buffer, .. } = &mut *wg_state;
             for wg_message in raw_batch.drain(..) {
                 let wg_message = match reassemble(fragment_buffer.as_mut(), wg_message) {
@@ -773,6 +819,13 @@ impl QuicWgConn {
                         continue;
                     }
                 };
+                // WireGuard has no empty message. neptun reads one as "send a packet that waits for a session", with the
+                // space of a handshake answer as its buffer, and panics when the packet does not fit: an empty
+                // datagram from the relay, or in Speed mode from a host that forges the relay's address, could end
+                // the process (Ombra patch P48).
+                if wg_message.is_empty() {
+                    continue;
+                }
                 tick_stats.wg_rx_count += 1;
                 if let Some(header) = WgControlMessageHeader::parse(&wg_message) {
                     header.log(WgMessageDirection::Received);
@@ -802,6 +855,9 @@ impl QuicWgConn {
             if batch_rx_bytes > 0 {
                 liveness_checker.received_traffic();
             }
+        }
+        if !timer_messages.is_empty() {
+            self.wg_sender.send_wg_messages(timer_messages, None);
         }
         if batch_rx_bytes > 0 {
             self.traffic_stats.rx_bytes.fetch_add(batch_rx_bytes, Ordering::Relaxed);
@@ -1233,6 +1289,9 @@ impl QuicWgConnHandshaking {
         transport_config.receive_window(CONTROL_STREAM_WINDOW.into());
         transport_config.send_window(CONTROL_STREAM_WINDOW.into());
         transport_config.max_idle_timeout(Some(QUIC_IDLE_TIMEOUT.try_into()?));
+        // No spin bit: it shows the round-trip time of the tunnel to each observer on the path, for its whole life,
+        // and the client has no use for it (Ombra patch P49).
+        transport_config.allow_spin(false);
         // Keep BBR. On a slow uplink it keeps the queue in front of the radio short: on mobile data (about 20 Mbit/s up)
         // the ping during an upload was 0.2 to 0.3 s with it and 1.2 to 2.2 s without a congestion controller (device
         // test 2026-11-10). It is quinn's BBR without ProbeRTT (Ombra patch P27, `bbr/mod.rs`). Cubic as the outer
@@ -1844,6 +1903,178 @@ mod tests {
             receiver.receive_wg_message().await.unwrap();
         }
         assert!(receiver.receive_wg_message().await.is_err());
+    }
+
+    /// A congestion controller with a fixed window.
+    #[derive(Clone, Debug)]
+    struct FixedWindow(u64);
+
+    impl quinn::congestion::Controller for FixedWindow {
+        fn on_congestion_event(&mut self, _now: std::time::Instant, _sent: std::time::Instant, _is_persistent_congestion: bool, _lost_bytes: u64) {}
+
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+        fn window(&self) -> u64 {
+            self.0
+        }
+
+        fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            self.0
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    impl quinn::congestion::ControllerFactory for FixedWindow {
+        fn build(self: Arc<Self>, _now: std::time::Instant, _current_mtu: u16) -> Box<dyn quinn::congestion::Controller> {
+            Box::new((*self).clone())
+        }
+    }
+
+    /// A QUIC connection with padding to `addr`, with a congestion window fixed at `window_packets` full-size packets:
+    /// quinn alone, without the relay protocol and WireGuard.
+    async fn connect_with_fixed_window(
+        server: &crate::test_relay::BurstServer,
+        addr: SocketAddr,
+        window_packets: u64,
+    ) -> (quinn::Endpoint, quinn::Connection) {
+        let mut transport_config = quinn::TransportConfig::default();
+        QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false }.apply_to(&mut transport_config);
+        let window = window_packets * u64::from(DEFAULT_UDP_PAYLOAD_SIZE);
+        transport_config.congestion_controller_factory(Arc::new(FixedWindow(window)));
+        let mut crypto = QuicWgConnHandshaking::rustls_config(server.cert.clone()).unwrap();
+        crypto.alpn_protocols = vec![b"h3".to_vec()];
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
+        config.transport_config(Arc::new(transport_config));
+        let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap().endpoint;
+        let conn = endpoint.connect_with(config, addr, DEFAULT_RELAY_SNI).unwrap().await.unwrap();
+        (endpoint, conn)
+    }
+
+    /// quinn-proto patch Q1 (`rust/quinn-proto`). With padding, quinn pads the packets that hold only an ACK. It counted
+    /// them against the congestion window, but such a packet does not cause an ACK: the peer covers it only in the next
+    /// ACK that it sends for another reason. After a download, the last of these packets stayed in the window. When
+    /// they filled it, quinn sent nothing more, and with no ack-eliciting packet in flight no timer ended the wait:
+    /// the tunnel was dead until the liveness check ended it. The window of two packets shows this with the one ACK
+    /// that follows each download; a larger window fills in the same way when the ACKs of one round trip of a fast
+    /// download do not fit it (seen in `lab/bench.rs`). The test failed before the patch.
+    #[tokio::test]
+    async fn with_padding_the_acks_of_a_download_do_not_fill_the_congestion_window() {
+        let server = crate::test_relay::BurstServer::spawn();
+        let (_endpoint, conn) = connect_with_fixed_window(&server, server.addr, 2).await;
+
+        // One request, 100 full-size answers: the download of an app that sends nothing in that time.
+        conn.send_datagram(Bytes::from_static(&[b'B', 0, 100])).unwrap();
+        for _ in 0..100 {
+            timeout(Duration::from_secs(5), conn.read_datagram()).await.unwrap().unwrap();
+        }
+        // The ACK of the last answers is out when quinn's longest ACK delay (25 ms) is over.
+        sleep(Duration::from_millis(100)).await;
+        conn.send_datagram(Bytes::from_static(b"echo")).unwrap();
+        let echo = timeout(Duration::from_secs(5), conn.read_datagram()).await;
+        assert_eq!(&echo.expect("the connection sends nothing after the download").unwrap()[..], b"echo");
+    }
+
+    /// quinn-proto patch Q3. After some seconds on a dead path, the packets that were sent are still in flight and
+    /// fill the congestion window, and the probe timeout doubled for each of them. The PING of a move to a new socket
+    /// then waited for the next timeout, some seconds away, so the new path looked dead to the liveness check and the
+    /// tunnel connected again. With the patch the PING goes at once. Before the patch the test failed in most runs
+    /// (it passed when a timeout was due just after the move).
+    #[tokio::test]
+    async fn after_a_dead_path_a_move_to_a_new_socket_sends_at_once() {
+        let server = crate::test_relay::BurstServer::spawn();
+        let (path, open) = LossyPath::with_switch(server.addr);
+        let (endpoint, conn) = connect_with_fixed_window(&server, path.addr, 4).await;
+        conn.send_datagram(Bytes::from_static(b"first")).unwrap();
+        timeout(Duration::from_secs(5), conn.read_datagram()).await.unwrap().unwrap();
+
+        // The path dies, as a network that is gone. The packets of the next 4 s fill the window.
+        open.store(false, Ordering::Relaxed);
+        for _ in 0..8 {
+            let _ = conn.send_datagram(Bytes::from_static(b"lost"));
+        }
+        sleep(Duration::from_secs(4)).await;
+
+        // The path is back, and the client moves to a new socket, as on a new network.
+        open.store(true, Ordering::Relaxed);
+        endpoint.rebind(new_udp(None).unwrap()).unwrap();
+        conn.send_datagram(Bytes::from_static(b"echo")).unwrap();
+        let echo = async { while conn.read_datagram().await.unwrap()[..] != b"echo"[..] {} };
+        timeout(Duration::from_millis(300), echo)
+            .await
+            .expect("the first packet on the new socket waited for a probe timeout");
+    }
+
+    /// Ombra patch P47: after a sleep the 1 Hz tick is late, so each path that uses the WireGuard session runs the
+    /// timers first when they are overdue. (The test cannot make a session old: it checks that the timers ran.)
+    #[tokio::test]
+    async fn overdue_wireguard_timers_run_before_the_session_is_used() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = connect(&relay, relay.addr, tuning).await;
+        // As after a sleep: the timers are overdue now.
+        let make_overdue = || conn.wg_state.lock().unwrap().wg_timers_overdue_at = WakeInstant::now();
+        let ran = || conn.wg_state.lock().unwrap().wg_timers_overdue_at > WakeInstant::now() + Duration::from_secs(1);
+
+        make_overdue();
+        conn.send(once(echo_request(1, 100).as_slice()));
+        assert!(ran(), "a packet from the TUN");
+        make_overdue();
+        conn.wake();
+        assert!(ran(), "a wake probe");
+        make_overdue();
+        let _ = conn.poll_liveness();
+        assert!(ran(), "a liveness poll");
+        make_overdue();
+        conn.decapsulate_batch(&mut vec![Bytes::from_static(&[4, 0, 0, 0])], &mut Vec::new());
+        assert!(ran(), "a message from the exit");
+        // Not overdue: the timers stay with the 1 Hz tick.
+        let overdue_at = conn.wg_state.lock().unwrap().wg_timers_overdue_at;
+        conn.send(once(echo_request(2, 100).as_slice()));
+        assert_eq!(conn.wg_state.lock().unwrap().wg_timers_overdue_at, overdue_at);
+
+        // The timers really run, and their message goes to the relay: with a keepalive period of 1 s, timers that
+        // are overdue more than 1 s after the last packet write a keepalive, which is one more QUIC datagram.
+        sleep(Duration::from_millis(1100)).await;
+        let datagrams_before = conn.quic_stats().unwrap().frame_tx.datagram;
+        let sent_before = {
+            let mut wg_state = conn.wg_state.lock().unwrap();
+            wg_state.wg.set_persistent_keepalive(1);
+            wg_state.wg_timers_overdue_at = WakeInstant::now();
+            wg_state.wg.stats().1
+        };
+        conn.decapsulate_batch(&mut vec![Bytes::from_static(&[4, 0, 0, 0])], &mut Vec::new());
+        assert_eq!(
+            conn.wg_state.lock().unwrap().wg.stats().1 - sent_before,
+            32,
+            "the timers wrote no keepalive"
+        );
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            conn.quic_stats().unwrap().frame_tx.datagram - datagrams_before,
+            1,
+            "the keepalive did not go out"
+        );
+    }
+
+    /// Ombra patch P48: WireGuard never sees an empty message. neptun would take it as the order to send a packet
+    /// that waits for a session, into a buffer that can be too small for it, and then it panics.
+    #[tokio::test]
+    async fn an_empty_wireguard_message_is_dropped() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = connect(&relay, relay.addr, tuning).await;
+        let received_before = conn.wg_state.lock().unwrap().tick_stats.wg_rx_count;
+        let mut packets = Vec::new();
+        conn.decapsulate_batch(&mut vec![Bytes::new()], &mut packets);
+        assert!(packets.is_empty());
+        assert_eq!(conn.wg_state.lock().unwrap().tick_stats.wg_rx_count, received_before);
     }
 
     fn quic_connection(handshaking: &QuicWgConnHandshaking) -> &RelayConnection {
