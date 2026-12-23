@@ -121,8 +121,8 @@ builds are signed with the key that `scripts/make-release-key.sh` makes; without
 about 9.1 MB of it (with LTO).
 
 Before each release tag, run `scripts/audit-rust.zsh`. It checks the Rust crates of the Android build
-against the RustSec advisory database (needs `cargo-deny`). It does not check `rust/quinn-proto`, a copy
-of quinn-proto with three patches (`rust/UPSTREAM.md`): read the RustSec list for that crate.
+against the RustSec advisory database (needs `cargo-deny`). `rust/quinn-proto` is a copy of quinn-proto
+with three patches (`rust/UPSTREAM.md`); the script checks the version of that copy in a second step.
 
 ## Licence
 

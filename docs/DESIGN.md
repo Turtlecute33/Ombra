@@ -74,7 +74,7 @@ Ombra/
   scripts/make-release-key.sh  Same pattern as Varco
   scripts/rust-notices.zsh     Writes the licence texts of the Rust crates into app/src/main/assets/licenses
   scripts/audit-rust.zsh       Checks the Rust crates against RustSec (cargo-deny), before each release tag
-                               (not rust/quinn-proto: read the RustSec list for that crate)
+                               (the version of the copy in rust/quinn-proto in a second step)
   scripts/lab.zsh              Runs the labs of the core on this Mac or on a phone, and compares two builds
   docs/DESIGN.md, docs/research/
   LICENSE (GPL-3.0 text), README.md
@@ -438,8 +438,8 @@ Android side:
   text tell the user (OMBRA-PRIV-003).
 - R8: strip `android.util.Log` calls below WARN in release (`-assumenosideeffects`); never log
   Status, AccountInfo, account numbers, tokens, keys or the `login` command.
-- Rust crates: `scripts/audit-rust.zsh` checks them against RustSec before each release tag, except the
-  patched copy in `rust/quinn-proto` (read the RustSec list for quinn-proto). The API
+- Rust crates: `scripts/audit-rust.zsh` checks them against RustSec before each release tag. For the
+  patched copy in `rust/quinn-proto` it checks the same version from crates.io in a second step. The API
   TLS of the core trusts only the roots in `webpki-roots`, so an old root list stays in the app until
   a crate update (OMBRA-SEC-001, OMBRA-SEC-005).
 - Clipboard: sensitive flag; clear after 60 s when possible.

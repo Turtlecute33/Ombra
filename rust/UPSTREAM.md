@@ -88,8 +88,8 @@ except for the patches below). `rust/obscura-core/Cargo.toml` uses it through `[
 core build against it, and `Cargo.lock` has the crate without a registry checksum. The reason for a copy: the
 patches change code inside the crate, and quinn has no setting for them (checked against quinn `main` on
 2026-12-23). To see the patches: `diff -r <cargo registry>/quinn-proto-0.11.19/src rust/quinn-proto/src`.
-`scripts/audit-rust.zsh` does not see a crate that is not from the registry: read the RustSec list for quinn-proto
-at each audit. After a quinn update, copy the new crate and apply the patches again (search for "Ombra patch Q").
+`cargo deny` does not see a crate that is not from the registry, so `scripts/audit-rust.zsh` checks the version of the
+copy from crates.io in a second step. After a quinn update, copy the new crate and apply the patches again (search for "Ombra patch Q").
 
 | Patch | Change |
 |---|---|
