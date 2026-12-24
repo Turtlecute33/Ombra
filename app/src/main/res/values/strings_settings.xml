@@ -130,6 +130,44 @@
     <string name="connection_stealth_only">These work only with Stealth.</string>
     <string name="connection_start">Start</string>
 
+    <!-- Hosting providers -->
+    <string name="hosting_title">Hosting providers</string>
+    <string name="hosting_summary_none">All providers</string>
+    <plurals name="hosting_summary_excluded">
+        <item quantity="one">%1$d excluded</item>
+        <item quantity="other">%1$d excluded</item>
+    </plurals>
+    <string name="hosting_note">Each server is in the data centre of a hosting provider. A provider that hosts your entry relay and your exit can see the two ends of your connection.</string>
+    <string name="hosting_blocked">No server fits these rules now.</string>
+    <string name="hosting_allow_all">Allow all providers</string>
+    <string name="hosting_lists_missing">The server lists are not loaded yet. You can add a rule when they are here.</string>
+    <string name="hosting_different">Different providers for entry and exit</string>
+    <string name="hosting_different_detail">Ombra uses an entry relay and an exit at different hosting providers. The connection can be slower.</string>
+    <string name="hosting_different_locked">Not possible now: no entry relay and exit with different known providers</string>
+    <string name="hosting_needed">Needed: no route is left without it</string>
+    <plurals name="hosting_relays">
+        <item quantity="one">%1$d relay</item>
+        <item quantity="other">%1$d relays</item>
+    </plurals>
+    <plurals name="hosting_unknown_entry">
+        <item quantity="one">%1$d relay has no known provider. Ombra does not use it while a rule applies to the entry relay.</item>
+        <item quantity="other">%1$d relays have no known provider. Ombra does not use them while a rule applies to the entry relay.</item>
+    </plurals>
+    <plurals name="hosting_unknown_exit">
+        <item quantity="one">%1$d server has no known provider. Ombra does not use it while a rule applies to the exit.</item>
+        <item quantity="other">%1$d servers have no known provider. Ombra does not use them while a rule applies to the exit.</item>
+    </plurals>
+    <string name="hosting_source_note">The provider names come with the app. They are made from public data when a version is released and can be out of date.</string>
+    <!-- A change that also moves the location: the reason, then the new location -->
+    <string name="hosting_move_title">Change your location too?</string>
+    <string name="hosting_move_exit">Your chosen exit does not fit this rule.</string>
+    <string name="hosting_move_entry">Your chosen entry relay does not fit this rule.</string>
+    <string name="hosting_move_confirm">Change both</string>
+    <string name="hosting_use_fastest_exit">Ombra then uses the fastest exit.</string>
+    <string name="hosting_use_fastest_entry">Ombra then uses the fastest entry relay.</string>
+    <string name="hosting_use_city_exit">Ombra then uses another exit server in %1$s.</string>
+    <string name="hosting_use_city_entry">Ombra then uses another entry relay in %1$s.</string>
+
     <!-- DNS -->
     <string name="dns_private_dns">Private DNS is set to %1$s in Android settings. Android then sends DNS queries there, so the settings on this page do not apply.</string>
     <string name="dns_private_dns_action">Open network settings</string>

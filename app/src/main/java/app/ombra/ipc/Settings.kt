@@ -2,6 +2,7 @@ package app.ombra.ipc
 
 import app.ombra.core.model.DnsContentBlock
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.PinnedLocation
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TunnelArgs
@@ -23,6 +24,8 @@ data class Settings(
     val mode: TunnelMode = TunnelMode.Quic,
     /** Used only in [TunnelMode.WireguardUdp]. */
     val udpMtu: Int = TunnelArgs.UDP_MTU_MIN,
+    /** Which hosting companies the entry relay and the exit can use. */
+    val hosting: HostingRules = HostingRules(),
     /** On by default: Stealth (QUIC) with padding is the main mode. A stored file keeps its value. */
     val padding: Boolean = true,
     val forceSmallMtu: Boolean = false,
@@ -51,11 +54,12 @@ data class Settings(
     val hideNotificationDetails: Boolean = true,
 ) {
     /** Rust tunnel arguments for these settings. */
-    fun tunnelArgs(): TunnelArgs = TunnelArgs.of(exit, relay, mode, udpMtu)
+    fun tunnelArgs(): TunnelArgs = TunnelArgs.of(exit, relay, mode, udpMtu, hosting)
 
     /** Clamps and cleans values that a patch could set out of range. */
     fun normalized(): Settings = copy(
         udpMtu = udpMtu.coerceIn(TunnelArgs.UDP_MTU_MIN, TunnelArgs.UDP_MTU_MAX),
+        hosting = hosting.normalized(),
         customDns = customDns.map(String::trim).filter(String::isNotEmpty).distinct(),
         sniRelay = sniRelay?.trim()?.takeIf(String::isNotEmpty),
         apiHostAlternate = apiHostAlternate?.trim()?.takeIf(String::isNotEmpty),

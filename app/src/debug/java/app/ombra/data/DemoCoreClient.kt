@@ -12,6 +12,7 @@ import app.ombra.core.model.ExitSelector
 import app.ombra.core.model.FreeTrialInfo
 import app.ombra.core.model.FreeTrialStatus
 import app.ombra.core.model.FundingMethod
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.OneExit
 import app.ombra.core.model.OneRelay
 import app.ombra.core.model.PinnedLocation
@@ -23,6 +24,7 @@ import app.ombra.core.model.TransportKind
 import app.ombra.core.model.TunnelMode
 import app.ombra.core.model.VpnStatus
 import app.ombra.core.model.jsonString
+import app.ombra.core.model.matches
 import app.ombra.ipc.IpcError
 import app.ombra.ipc.IpcJson
 import app.ombra.ipc.Request
@@ -83,7 +85,8 @@ enum class DemoAccount { TopUp, Trial, Renews, Expiring }
 /**
  * Extras after the scenario, comma-separated: `alwayson`, `lockdown` (always-on with "Block
  * connections without VPN"), `privatedns`, `restricted` (battery), `trial`, `renews`, `expiring`,
- * `custom` (custom DNS, split tunnel, pins), `speed` (Speed mode), `norelays`, `nolists`.
+ * `custom` (custom DNS, split tunnel, pins), `speed` (Speed mode), `hosting` (different hosting
+ * providers for the two hops, and no M247 exit), `norelays`, `nolists`.
  * Example: `--es demo connected,lockdown,custom`.
  */
 data class DemoOptions(
@@ -91,6 +94,7 @@ data class DemoOptions(
     val account: DemoAccount = DemoAccount.TopUp,
     val customSettings: Boolean = false,
     val speedMode: Boolean = false,
+    val hostingRules: Boolean = false,
     val relays: Boolean = true,
     val exits: Boolean = true,
 ) {
@@ -106,6 +110,7 @@ data class DemoOptions(
                 "expiring" -> options.copy(account = DemoAccount.Expiring)
                 "custom" -> options.copy(customSettings = true)
                 "speed" -> options.copy(speedMode = true)
+                "hosting" -> options.copy(hostingRules = true)
                 "norelays" -> options.copy(relays = false)
                 "nolists" -> options.copy(relays = false, exits = false)
                 else -> options
@@ -161,7 +166,7 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
         setVpn(connecting(error = null))
         delay(CONNECT_MS)
         sessionStart = SystemClock.elapsedRealtime()
-        setVpn(connectedTo(currentSettings()))
+        setVpn(tunnelTo(currentSettings()))
     }
 
     override fun disconnect() = runTunnel {
@@ -197,7 +202,8 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
 
     /**
      * A fix for a failing connect (another mode or relay) lets the next attempt succeed. Like the
-     * core, a new exit, relay or mode while connected reconnects at once.
+     * core, a new exit, relay or mode while connected reconnects at once, and so do new hosting rules
+     * that the tunnel breaks. A tunnel that obeys them stays up.
      */
     private fun updateSettings(request: Request.UpdateSettings): Settings {
         val before = currentSettings()
@@ -205,8 +211,14 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
         settingsState.value = updated
         val vpn = statusState.value?.vpnStatus
         val failing = (vpn as? VpnStatus.Connecting)?.connectError != null
-        val moved = vpn is VpnStatus.Connected && updated.tunnelArgs() != before.tunnelArgs()
-        if (failing || moved) connect()
+        val old = before.tunnelArgs()
+        val new = updated.tunnelArgs()
+        when {
+            failing -> connect()
+            vpn !is VpnStatus.Connected || new == old -> Unit
+            new.copy(hosting = old.hosting) == old && new.hosting.allows(vpn.relay.hosting, vpn.exit.hosting) -> setVpn(vpn.copy(tunnelArgs = new))
+            else -> connect()
+        }
         return updated
     }
 
@@ -241,7 +253,7 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
             DemoScenario.Expired -> loggedIn(VpnStatus.Disconnected, active = false, account)
             DemoScenario.Connecting -> loggedIn(connecting(error = null), active = true, account)
             DemoScenario.Reconnecting -> loggedIn(connecting(error = null, reconnecting = true), active = true, account)
-            DemoScenario.Connected -> loggedIn(connectedTo(currentSettings()), active = true, account)
+            DemoScenario.Connected -> loggedIn(tunnelTo(currentSettings()), active = true, account)
             is DemoScenario.Failing ->
                 loggedIn(connecting(scenario.error), active = scenario.error != ConnectErrorCode.AccountExpired, account)
         }
@@ -260,56 +272,73 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
         const val MULLVAD = "Mullvad VPN"
         const val OTHER_PROVIDER = "Example Hosting"
 
+        // Names of real hosting companies, so that the screens read true. Which server is where is made up.
+        const val DATAPACKET = "DataPacket"
+        const val IT7 = "IT7"
+        const val M247 = "M247"
+        const val S31173 = "31173"
+        const val TZULO = "Tzulo"
+        const val XTOM = "xtom"
+
         val LOGGED_OUT = Status(version = VERSION)
 
         // Addresses from the documentation ranges (RFC 5737); keys are made up. Two exits are not
         // run by Mullvad, so the DNS block list note shows.
         val EXITS = listOf(
-            exit("se-sto-wg-001", "se", "sto", "Stockholm", tier = 1),
-            exit("se-sto-wg-002", "se", "sto", "Stockholm", datacenter = 2),
-            exit("se-got-wg-001", "se", "got", "Gothenburg"),
-            exit("nl-ams-wg-001", "nl", "ams", "Amsterdam", tier = 1),
-            exit("nl-ams-wg-002", "nl", "ams", "Amsterdam", datacenter = 2),
-            exit("nl-ams-wg-003", "nl", "ams", "Amsterdam", provider = OTHER_PROVIDER, datacenter = 3),
-            exit("ch-zrh-wg-001", "ch", "zrh", "Zürich"),
-            exit("ch-zrh-wg-002", "ch", "zrh", "Zürich", datacenter = 2),
-            exit("de-fra-wg-001", "de", "fra", "Frankfurt"),
-            exit("de-fra-wg-002", "de", "fra", "Frankfurt", datacenter = 2),
-            exit("de-ber-wg-001", "de", "ber", "Berlin"),
-            exit("gb-lon-wg-001", "gb", "lon", "London"),
-            exit("gb-lon-wg-002", "gb", "lon", "London", provider = OTHER_PROVIDER, datacenter = 2),
-            exit("gb-man-wg-001", "gb", "man", "Manchester"),
-            exit("us-nyc-wg-001", "us", "nyc", "New York"),
-            exit("us-nyc-wg-002", "us", "nyc", "New York", datacenter = 2),
-            exit("us-lax-wg-001", "us", "lax", "Los Angeles"),
-            exit("us-mia-wg-001", "us", "mia", "Miami"),
-            exit("ca-tor-wg-001", "ca", "tor", "Toronto"),
-            exit("fr-par-wg-001", "fr", "par", "Paris"),
-            exit("es-mad-wg-001", "es", "mad", "Madrid"),
-            exit("it-mil-wg-001", "it", "mil", "Milan"),
-            exit("at-vie-wg-001", "at", "vie", "Vienna"),
-            exit("no-osl-wg-001", "no", "osl", "Oslo"),
-            exit("dk-cph-wg-001", "dk", "cph", "Copenhagen"),
-            exit("fi-hel-wg-001", "fi", "hel", "Helsinki"),
-            exit("pl-waw-wg-001", "pl", "waw", "Warsaw"),
-            exit("ro-buh-wg-001", "ro", "buh", "Bucharest"),
-            exit("jp-tyo-wg-001", "jp", "tyo", "Tokyo"),
-            exit("sg-sin-wg-001", "sg", "sin", "Singapore"),
-            exit("au-syd-wg-001", "au", "syd", "Sydney"),
-            exit("br-sao-wg-001", "br", "sao", "São Paulo"),
+            exit("se-sto-wg-001", "se", "sto", "Stockholm", S31173, tier = 1),
+            exit("se-sto-wg-002", "se", "sto", "Stockholm", DATAPACKET, datacenter = 2),
+            exit("se-got-wg-001", "se", "got", "Gothenburg", S31173),
+            exit("nl-ams-wg-001", "nl", "ams", "Amsterdam", S31173, tier = 1),
+            exit("nl-ams-wg-002", "nl", "ams", "Amsterdam", DATAPACKET, datacenter = 2),
+            exit("nl-ams-wg-003", "nl", "ams", "Amsterdam", XTOM, provider = OTHER_PROVIDER, datacenter = 3),
+            exit("ch-zrh-wg-001", "ch", "zrh", "Zürich", S31173),
+            exit("ch-zrh-wg-002", "ch", "zrh", "Zürich", DATAPACKET, datacenter = 2),
+            exit("de-fra-wg-001", "de", "fra", "Frankfurt", S31173),
+            exit("de-fra-wg-002", "de", "fra", "Frankfurt", M247, datacenter = 2),
+            exit("de-ber-wg-001", "de", "ber", "Berlin", S31173),
+            exit("gb-lon-wg-001", "gb", "lon", "London", S31173),
+            exit("gb-lon-wg-002", "gb", "lon", "London", XTOM, provider = OTHER_PROVIDER, datacenter = 2),
+            exit("gb-man-wg-001", "gb", "man", "Manchester", M247),
+            exit("us-nyc-wg-001", "us", "nyc", "New York", M247),
+            exit("us-nyc-wg-002", "us", "nyc", "New York", DATAPACKET, datacenter = 2),
+            exit("us-lax-wg-001", "us", "lax", "Los Angeles", TZULO),
+            exit("us-mia-wg-001", "us", "mia", "Miami", DATAPACKET),
+            exit("ca-tor-wg-001", "ca", "tor", "Toronto", TZULO),
+            exit("fr-par-wg-001", "fr", "par", "Paris", DATAPACKET),
+            exit("es-mad-wg-001", "es", "mad", "Madrid", DATAPACKET),
+            exit("it-mil-wg-001", "it", "mil", "Milan", DATAPACKET),
+            exit("at-vie-wg-001", "at", "vie", "Vienna", M247),
+            exit("no-osl-wg-001", "no", "osl", "Oslo", S31173),
+            exit("dk-cph-wg-001", "dk", "cph", "Copenhagen", S31173),
+            exit("fi-hel-wg-001", "fi", "hel", "Helsinki", S31173),
+            exit("pl-waw-wg-001", "pl", "waw", "Warsaw", DATAPACKET),
+            exit("ro-buh-wg-001", "ro", "buh", "Bucharest", M247),
+            exit("jp-tyo-wg-001", "jp", "tyo", "Tokyo", XTOM),
+            exit("sg-sin-wg-001", "sg", "sin", "Singapore", DATAPACKET),
+            exit("au-syd-wg-001", "au", "syd", "Sydney", M247),
+            exit("br-sao-wg-001", "br", "sao", "São Paulo", DATAPACKET),
         )
         val RELAYS = listOf(
-            relay("nl-ams-r1", "nl", "ams", "Amsterdam", "203.0.113.7"),
-            relay("nl-ams-r2", "nl", "ams", "Amsterdam", "203.0.113.8"),
-            relay("de-fra-r1", "de", "fra", "Frankfurt", "203.0.113.21"),
-            relay("gb-lon-r1", "gb", "lon", "London", "203.0.113.40"),
-            relay("us-nyc-r1", "us", "nyc", "New York", "198.51.100.4"),
-            relay("us-lax-r1", "us", "lax", "Los Angeles", "198.51.100.9"),
-            relay("sg-sin-r1", "sg", "sin", "Singapore", "192.0.2.15"),
-            relay("jp-tyo-r1", "jp", "tyo", "Tokyo", "192.0.2.30"),
+            relay("nl-ams-r1", "nl", "ams", "Amsterdam", "203.0.113.7", DATAPACKET),
+            relay("nl-ams-r2", "nl", "ams", "Amsterdam", "203.0.113.8", DATAPACKET),
+            relay("de-fra-r1", "de", "fra", "Frankfurt", "203.0.113.21", DATAPACKET),
+            relay("gb-lon-r1", "gb", "lon", "London", "203.0.113.40", DATAPACKET),
+            relay("us-nyc-r1", "us", "nyc", "New York", "198.51.100.4", DATAPACKET),
+            relay("us-lax-r1", "us", "lax", "Los Angeles", "198.51.100.9", IT7),
+            relay("sg-sin-r1", "sg", "sin", "Singapore", "192.0.2.15", null),
+            relay("jp-tyo-r1", "jp", "tyo", "Tokyo", "192.0.2.30", IT7),
         )
 
-        fun exit(id: String, country: String, city: String, name: String, provider: String = MULLVAD, datacenter: Long = 1, tier: Int = 2) = OneExit(
+        fun exit(
+            id: String,
+            country: String,
+            city: String,
+            name: String,
+            hosting: String,
+            provider: String = MULLVAD,
+            datacenter: Long = 1,
+            tier: Int = 2,
+        ) = OneExit(
             id = id,
             countryCode = country,
             cityCode = city,
@@ -319,14 +348,20 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
             providerUrl = if (provider == MULLVAD) "https://mullvad.net/servers" else "https://example.com/servers",
             datacenterId = datacenter,
             tier = tier,
+            hosting = hosting,
         )
 
-        fun relay(id: String, country: String, city: String, name: String, ip: String) =
-            OneRelay(id, country, city, name, ipV4 = ip, ports = listOf(443, 8443))
+        fun relay(id: String, country: String, city: String, name: String, ip: String, hosting: String?) =
+            OneRelay(id, country, city, name, ipV4 = ip, ports = listOf(443, 8443), hosting = hosting)
 
         fun settingsFor(scenario: DemoScenario, options: DemoOptions): Settings {
             val failingUdp = (scenario as? DemoScenario.Failing)?.error == ConnectErrorCode.UdpHandshakeFailed
-            val base = if (failingUdp || options.speedMode) Settings(mode = TunnelMode.WireguardUdp, udpMtu = 1380) else Settings()
+            val hosting = if (options.hostingRules) HostingRules(different = true, excludedExit = setOf(M247)) else HostingRules()
+            val base = if (failingUdp || options.speedMode) {
+                Settings(mode = TunnelMode.WireguardUdp, udpMtu = 1380, hosting = hosting)
+            } else {
+                Settings(hosting = hosting)
+            }
             if (!options.customSettings) return base
             return base.copy(
                 exit = ExitSelector.City("ch", "zrh"),
@@ -365,19 +400,15 @@ class DemoCoreClient(scenario: DemoScenario, private val options: DemoOptions = 
             return Status(version = VERSION, vpnStatus = vpn, loggedIn = true, account = AccountStatus(info, now - 240))
         }
 
-        fun connectedTo(settings: Settings): VpnStatus.Connected {
-            val exit = when (val selector = settings.exit) {
-                is ExitSelector.Country -> EXITS.firstOrNull { it.countryCode == selector.countryCode }
-                is ExitSelector.City -> EXITS.firstOrNull { it.countryCode == selector.countryCode && it.cityCode == selector.cityCode }
-                is ExitSelector.Exit -> EXITS.firstOrNull { it.id == selector.id }
-                ExitSelector.Any -> null
-            } ?: EXITS.first()
-            val relay = when (val selector = settings.relay) {
-                is RelaySelector.Country -> RELAYS.firstOrNull { it.countryCode == selector.countryCode }
-                is RelaySelector.City -> RELAYS.firstOrNull { it.countryCode == selector.countryCode && it.cityCode == selector.cityCode }
-                is RelaySelector.Relay -> RELAYS.firstOrNull { it.id == selector.id }
-                RelaySelector.Any -> null
-            } ?: RELAYS.first()
+        /**
+         * Like the core: a tunnel through the first exit and relay of the chosen locations that the
+         * hosting rules allow. Without such a pair, the attempt fails.
+         */
+        fun tunnelTo(settings: Settings): VpnStatus {
+            val relays = RELAYS.filter(settings.relay::matches).ifEmpty { RELAYS }
+            val (exit, relay) = EXITS.filter(settings.exit::matches).ifEmpty { EXITS }.firstNotNullOfOrNull { exit ->
+                relays.firstOrNull { settings.hosting.allows(it.hosting, exit.hosting) }?.let { exit to it }
+            } ?: return VpnStatus.Connecting(settings.tunnelArgs(), ConnectErrorCode.NoAllowedServer, reconnecting = false)
             return VpnStatus.Connected(
                 tunnelArgs = settings.tunnelArgs(),
                 exit = exit,

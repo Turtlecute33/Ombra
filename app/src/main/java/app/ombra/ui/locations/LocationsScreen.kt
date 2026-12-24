@@ -41,6 +41,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -64,6 +65,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import app.ombra.R
 import app.ombra.data.CoreSource
 import app.ombra.data.SettingsEditor
+import app.ombra.ui.components.ConfirmDialog
+import app.ombra.ui.components.DISABLED_ALPHA
 import app.ombra.ui.components.EmptyState
 import app.ombra.ui.components.GroupItem
 import app.ombra.ui.components.Icons
@@ -73,6 +76,7 @@ import app.ombra.ui.components.SectionHeader
 import app.ombra.ui.components.countryName
 import app.ombra.ui.components.flagEmoji
 import app.ombra.ui.nav.LocationSide
+import app.ombra.ui.settings.moveText
 import app.ombra.ui.theme.OmbraTextStyles
 import app.ombra.ui.theme.OmbraTheme
 import app.ombra.ui.theme.Spacing
@@ -118,6 +122,18 @@ fun LocationsScreen(
             bottomPadding = contentPadding.calculateBottomPadding(),
             refreshing = vm.refreshing,
             actions = actions,
+        )
+    }
+
+    vm.question?.let { question ->
+        val exitChosen = question.side == LocationSide.Exit
+        val reason = stringResource(if (exitChosen) R.string.locations_move_entry else R.string.locations_move_exit)
+        ConfirmDialog(
+            title = stringResource(if (exitChosen) R.string.locations_move_entry_title else R.string.locations_move_exit_title),
+            text = "$reason ${moveText(question.move)}",
+            confirmLabel = stringResource(R.string.hosting_move_confirm),
+            onConfirm = { vm.confirm { chosen() } },
+            onDismiss = vm::dismiss,
         )
     }
 }
@@ -275,6 +291,7 @@ private fun CountryItem(row: CountryRow, actions: RowActions) {
         ),
         selected = row.selected,
         inUse = row.inUse,
+        blocked = row.blocked,
         flag = flagEmoji(row.code),
         onClick = { actions.choose(Choice.Country(row.code)) },
     ) {
@@ -294,6 +311,7 @@ private fun CityItem(row: CityRow, actions: RowActions) {
         supporting = if (row.pinnedSection) joined(countryName(row.countryCode), servers) else servers,
         selected = row.selected,
         inUse = row.inUse,
+        blocked = row.blocked,
         flag = if (row.pinnedSection) flagEmoji(row.countryCode) else null,
         indent = if (row.pinnedSection) 0.dp else CITY_INDENT,
         onClick = { actions.choose(Choice.City(row.countryCode, row.code)) },
@@ -312,12 +330,17 @@ private fun ServerItem(row: ServerRow, side: LocationSide, actions: RowActions) 
     val server = row.server
     val facts = if (side == LocationSide.Exit) {
         joined(
-            server.provider,
+            // One name only, to keep the line short. On a blocked row the operator would read as the excluded company.
+            server.hosting ?: server.provider.takeUnless { row.blocked },
             server.datacenterId?.let { stringResource(R.string.locations_datacenter, it) },
             server.tier?.let { stringResource(R.string.locations_tier, it) },
         )
     } else {
-        joined(if (row.pinnedSection) "${server.cityName}, ${countryName(server.countryCode)}" else server.cityName, server.address)
+        joined(
+            if (row.pinnedSection) "${server.cityName}, ${countryName(server.countryCode)}" else server.cityName,
+            server.hosting,
+            server.address,
+        )
     }
     PlaceRow(
         title = server.id,
@@ -325,6 +348,7 @@ private fun ServerItem(row: ServerRow, side: LocationSide, actions: RowActions) 
         supporting = facts,
         selected = row.selected,
         inUse = row.inUse,
+        blocked = row.blocked,
         flag = if (row.pinnedSection) flagEmoji(server.countryCode) else null,
         indent = if (row.pinnedSection) 0.dp else SERVER_INDENT,
         onClick = { actions.choose(Choice.Server(server.id)) },
@@ -333,13 +357,17 @@ private fun ServerItem(row: ServerRow, side: LocationSide, actions: RowActions) 
     }
 }
 
-/** A choosable place. The row announces "selected"; the check mark only shows it. */
+/**
+ * A choosable place. The row announces "selected"; the check mark only shows it. The hosting rules
+ * refuse a [blocked] place: its text is dimmed and a tap does nothing, but its buttons work.
+ */
 @Composable
 private fun PlaceRow(
     title: String,
     supporting: String,
     selected: Boolean,
     inUse: Boolean,
+    blocked: Boolean,
     onClick: () -> Unit,
     flag: String? = null,
     indent: Dp = 0.dp,
@@ -347,23 +375,28 @@ private fun PlaceRow(
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val useLabel = stringResource(R.string.locations_use)
+    val textAlpha = if (blocked) Modifier.alpha(DISABLED_ALPHA) else Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .clickable(onClickLabel = useLabel, onClick = onClick)
+            .clickable(enabled = !blocked, onClickLabel = useLabel, onClick = onClick)
             .semantics { this.selected = selected }
             .padding(start = Spacing.l + indent, end = Spacing.xs, top = Spacing.s, bottom = Spacing.s),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (flag != null) {
             // The name follows; a screen reader would only repeat it as "flag of ...".
-            Text(flag, style = MaterialTheme.typography.titleLarge, modifier = Modifier.clearAndSetSemantics {})
+            Text(flag, style = MaterialTheme.typography.titleLarge, modifier = textAlpha.clearAndSetSemantics {})
             Spacer(Modifier.width(Spacing.l))
         }
-        Column(Modifier.weight(1f)) {
+        Column(textAlpha.weight(1f)) {
             Text(title, style = titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(withInUse(supporting, inUse), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                withState(supporting, inUse, blocked),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         if (selected) SelectedMark(Modifier.padding(horizontal = Spacing.s))
         actions()
@@ -371,14 +404,21 @@ private fun PlaceRow(
 }
 
 @Composable
-private fun withInUse(text: String, inUse: Boolean): AnnotatedString {
-    if (!inUse) return AnnotatedString(text)
+private fun withState(text: String, inUse: Boolean, blocked: Boolean): AnnotatedString {
+    if (!inUse && !blocked) return AnnotatedString(text)
     val connected = stringResource(R.string.locations_connected)
+    val excluded = stringResource(R.string.locations_blocked)
     val color = OmbraTheme.status.success
     return buildAnnotatedString {
         append(text)
-        append(SEPARATOR)
-        withStyle(SpanStyle(color = color)) { append(connected) }
+        if (inUse) {
+            append(SEPARATOR)
+            withStyle(SpanStyle(color = color)) { append(connected) }
+        }
+        if (blocked) {
+            append(SEPARATOR)
+            append(excluded)
+        }
     }
 }
 

@@ -3,6 +3,7 @@ package app.ombra.ui.connect
 import app.ombra.R
 import app.ombra.core.model.ConnectErrorCode
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.OneExit
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TransportKind
@@ -12,6 +13,8 @@ import app.ombra.core.model.VpnStatus
 import app.ombra.ipc.Settings
 import app.ombra.ui.connectErrorText
 import app.ombra.ui.components.Hop
+import app.ombra.ui.fixLabel
+import app.ombra.ui.settings.HostingMark
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -184,6 +187,132 @@ class ConnectStateTest {
         // A country or "Fastest" names no server while the tunnel is down.
         assertNull(state(VpnStatus.Disconnected, Settings(exit = ExitSelector.Country("se"))).rotateExitTo)
         assertNull(state(connecting()).rotateExitTo)
+    }
+
+    @Test
+    fun theHostingMarkComesFromTheTunnelElseFromTheSettings() {
+        val chosen = Settings(hosting = HostingRules(excludedExit = setOf("A", "B")))
+        val live = TunnelArgs(hosting = HostingRules(different = true))
+        assertNull(state(VpnStatus.Disconnected).hosting)
+        assertEquals(HostingMark(different = false, excluded = 2), state(VpnStatus.Disconnected, chosen).hosting)
+        assertEquals(HostingMark(different = false, excluded = 2), state(null, chosen).hosting)
+        assertEquals(HostingMark(different = true, excluded = 0), state(connecting(args = live), chosen).hosting)
+        assertEquals(HostingMark(different = true, excluded = 0), state(connected().copy(tunnelArgs = live), chosen).hosting)
+        assertNull(state(connected(), chosen).hosting, "the live tunnel does not have the new rules yet")
+    }
+
+    @Test
+    fun withARuleTheLiveHopsShowTheHostingCompany() {
+        val vpn = connected().let { it.copy(exit = it.exit.copy(hosting = "DataPacket"), relay = it.relay.copy(hosting = "M247")) }
+        val free = state(vpn)
+        assertEquals(Hop("nl", "Amsterdam"), free.entry)
+        assertEquals(Hop("se", "Stockholm", "Mullvad"), free.exit)
+
+        val rules = TunnelArgs(hosting = HostingRules(different = true))
+        val ruled = state(vpn.copy(tunnelArgs = rules))
+        assertEquals(Hop("nl", "Amsterdam", "M247"), ruled.entry)
+        assertEquals(Hop("se", "Stockholm", "DataPacket"), ruled.exit)
+        // Never the operator: with a rule, its name would read as a hosting company.
+        val unknown = state(connected().copy(tunnelArgs = rules))
+        assertEquals(Hop("nl", "Amsterdam"), unknown.entry)
+        assertEquals(Hop("se", "Stockholm"), unknown.exit)
+    }
+
+    @Test
+    fun aRotationSkipsTheServersThatTheRulesRefuse() {
+        fun exit(number: Int, hosting: String?) = stockholm.copy(id = "se-sto-00$number", hosting = hosting)
+        val exits = listOf(exit(1, "A"), exit(2, "B"), exit(3, null), exit(4, "C"))
+        val relays = listOf(amsterdam.copy(hosting = "B"), amsterdam.copy(id = "relay-nl-2", hosting = "C"))
+        fun next(vpn: VpnStatus, rules: HostingRules, exit: ExitSelector = ExitSelector.Any, relay: RelaySelector = RelaySelector.Any) =
+            connectUiState(status(vpn), Settings(exit = exit, relay = relay, hosting = rules), exits, relays, null, null).rotateExitTo
+
+        val live = connected().let { it.copy(relay = it.relay.copy(hosting = "B")) }
+        assertEquals("se-sto-002", next(live, HostingRules()))
+        assertEquals("se-sto-004", next(live, HostingRules(excludedExit = setOf("B"))), "B is excluded, and the company of 003 is not known")
+        // The server in use is excluded now: the next allowed one comes.
+        assertEquals("se-sto-002", next(live, HostingRules(excludedExit = setOf("A"))))
+        assertNull(next(live, HostingRules(excludedExit = setOf("B", "C"))), "all others are excluded")
+        // The relay in use is at B; C needs no other relay.
+        assertEquals("se-sto-004", next(live, HostingRules(different = true)))
+        assertNull(next(live, HostingRules(different = true, excludedExit = setOf("C"))))
+
+        // While the tunnel is down, the relays of the choice count.
+        val first = ExitSelector.Exit("se-sto-001")
+        assertEquals("se-sto-002", next(VpnStatus.Disconnected, HostingRules(different = true), first))
+        assertEquals("se-sto-004", next(VpnStatus.Disconnected, HostingRules(different = true), first, RelaySelector.Relay("relay-nl-1")))
+        assertEquals("se-sto-002", next(VpnStatus.Disconnected, HostingRules(different = true), first, RelaySelector.Relay("relay-nl-2")))
+    }
+
+    @Test
+    fun noAllowedServerOffersTheLocationElseTheRules() {
+        fun state(settings: Settings, exits: List<OneExit>) = connectUiState(
+            status(connecting(ConnectErrorCode.NoAllowedServer, args = settings.tunnelArgs())),
+            settings,
+            exits,
+            listOf(amsterdam.copy(hosting = "A")),
+            null,
+            ConnectErrorCode.NoAllowedServer,
+        )
+        val clash = Settings(exit = ExitSelector.Exit("se-sto-001"), hosting = HostingRules(excludedExit = setOf("A")))
+        val inA = stockholm.copy(hosting = "A")
+        val movable = state(clash, listOf(inA, stockholm.copy(id = "se-sto-002", hosting = "B")))
+        assertTrue(movable.hostingFix)
+        assertEquals(ErrorFix.UseAllowedLocation, fixFor(ConnectErrorCode.NoAllowedServer, movable))
+        assertEquals(R.string.error_no_allowed_server_location, connectErrorText(ConnectErrorCode.NoAllowedServer, movable))
+        // The fix is on its way: the settings have the new location, the core still reports the old args.
+        val onItsWay = connectUiState(
+            status(connecting(ConnectErrorCode.NoAllowedServer, args = clash.tunnelArgs())),
+            clash.copy(exit = ExitSelector.City("se", "sto")),
+            listOf(inA, stockholm.copy(id = "se-sto-002", hosting = "B")),
+            listOf(amsterdam.copy(hosting = "A")),
+            null,
+            ConnectErrorCode.NoAllowedServer,
+        )
+        assertTrue(onItsWay.hostingFix)
+
+        // No location helps, no list is there, or the route is good as chosen: only the rules can change.
+        val fits = Settings(hosting = HostingRules(excludedExit = setOf("B")))
+        listOf(state(clash, listOf(inA)), state(clash, emptyList()), state(fits, listOf(inA))).forEach {
+            assertFalse(it.hostingFix)
+            assertEquals(ErrorFix.OpenHosting, fixFor(ConnectErrorCode.NoAllowedServer, it))
+            assertEquals(R.string.error_no_allowed_server, connectErrorText(ConnectErrorCode.NoAllowedServer, it))
+        }
+        assertEquals(R.string.fix_use_allowed_location, fixLabel(ErrorFix.UseAllowedLocation))
+        assertEquals(R.string.fix_open_hosting, fixLabel(ErrorFix.OpenHosting))
+    }
+
+    @Test
+    fun noRelayNamesTheRulesThatLimitTheRelays() {
+        fun chosen(rules: HostingRules, mode: TunnelMode = TunnelMode.Quic, relay: RelaySelector = RelaySelector.Any) =
+            state(VpnStatus.Disconnected, Settings(mode = mode, relay = relay, hosting = rules))
+        listOf(HostingRules(different = true), HostingRules(excludedEntry = setOf("A"))).forEach { rules ->
+            val quic = chosen(rules)
+            assertTrue(quic.hostingLimitsEntry)
+            assertEquals(R.string.error_no_relay_hosting, connectErrorText(ConnectErrorCode.NoRelay, quic))
+            assertEquals(ErrorFix.UseTcpTls, fixFor(ConnectErrorCode.NoRelay, quic), "UDP can be the problem, with a rule too")
+            val tcp = chosen(rules, TunnelMode.TcpTls)
+            assertEquals(R.string.error_no_relay_hosting, connectErrorText(ConnectErrorCode.NoRelay, tcp))
+            assertEquals(ErrorFix.OpenHosting, fixFor(ConnectErrorCode.NoRelay, tcp))
+            val relay = chosen(rules, relay = RelaySelector.Relay("relay-nl-1"))
+            assertEquals(R.string.error_no_relay_chosen, connectErrorText(ConnectErrorCode.NoRelay, relay))
+            assertEquals(ErrorFix.UseFastestRelay, fixFor(ConnectErrorCode.NoRelay, relay))
+        }
+        // A rule that refuses no relay of the lists: the cause of `noRelay` is the network, as without a rule.
+        val allRelaysFit = connectUiState(
+            status(VpnStatus.Disconnected),
+            Settings(mode = TunnelMode.TcpTls, hosting = HostingRules(different = true)),
+            listOf(stockholm.copy(hosting = "A"), stockholm.copy(id = "se-sto-002", hosting = "B")),
+            listOf(amsterdam.copy(hosting = "A")),
+            null,
+            null,
+        )
+        assertFalse(allRelaysFit.hostingLimitsEntry)
+        assertEquals(R.string.error_no_relay_tcp, connectErrorText(ConnectErrorCode.NoRelay, allRelaysFit))
+        // A rule for the exit alone refuses no relay.
+        val exitOnly = chosen(HostingRules(excludedExit = setOf("A")), TunnelMode.TcpTls)
+        assertFalse(exitOnly.hostingLimitsEntry)
+        assertEquals(R.string.error_no_relay_tcp, connectErrorText(ConnectErrorCode.NoRelay, exitOnly))
+        assertNull(fixFor(ConnectErrorCode.NoRelay, exitOnly))
     }
 
     @Test

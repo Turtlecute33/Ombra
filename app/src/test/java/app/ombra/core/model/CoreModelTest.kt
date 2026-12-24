@@ -88,9 +88,21 @@ class CoreModelTest {
     fun connectSendsTheFullTunnelArgs() {
         val args = TunnelArgs.of(ExitSelector.City("US", "nyc"), RelaySelector.Country("DE"), TunnelMode.Quic, 1280)
         assertCommand(
-            """{"setTunnelArgs":{"args":{"exit":{"city":{"country_code":"US","city_code":"nyc"}},"relay":{"country":{"country_code":"DE"}},"mode":"quic","udpMtu":null},"active":true}}""",
+            """{"setTunnelArgs":{"args":{"exit":{"city":{"country_code":"US","city_code":"nyc"}},"relay":{"country":{"country_code":"DE"}},"mode":"quic","udpMtu":null,"hosting":{"different":false,"excludedEntry":[],"excludedExit":[]}},"active":true}}""",
             CoreCommands.connect(args),
         )
+    }
+
+    @Test
+    fun tunnelArgsHoldTheHostingRules() {
+        val args = TunnelArgs.of(ExitSelector.Any, RelaySelector.Any, TunnelMode.Quic, 1280, HostingRules(different = true, excludedExit = setOf("M247")))
+        assertEquals(
+            """{"exit":{"any":{}},"relay":{"any":{}},"mode":"quic","udpMtu":null,"hosting":{"different":true,"excludedEntry":[],"excludedExit":["M247"]}}""",
+            CoreJson.encodeToString(TunnelArgs.serializer(), args),
+        )
+        // The arrays are sorted without duplicates, as Rust writes them.
+        val unsorted = TunnelArgs.of(ExitSelector.Any, RelaySelector.Any, TunnelMode.Quic, 1280, HostingRules(excludedEntry = linkedSetOf("M247", "DataPacket", " M247")))
+        assertEquals(listOf("DataPacket", "M247"), unsorted.hosting.excludedEntry.toList())
     }
 
     // ---- P1 / P2 shapes -----------------------------------------------------------------------
@@ -119,10 +131,11 @@ class CoreModelTest {
     fun tunnelArgsWireguardUdp() {
         val args = roundTrip(
             TunnelArgs.serializer(),
-            """{"exit":{"exit":{"id":"NYC-001"}},"relay":{"relay":{"id":"relay-1"}},"mode":"wireguardUdp","udpMtu":1400}""",
+            """{"exit":{"exit":{"id":"NYC-001"}},"relay":{"relay":{"id":"relay-1"}},"mode":"wireguardUdp","udpMtu":1400,"hosting":{"different":false,"excludedEntry":["M247"],"excludedExit":[]}}""",
         )
         assertEquals(TunnelMode.WireguardUdp, args.mode)
         assertEquals(1400, args.udpMtu)
+        assertEquals(HostingRules(excludedEntry = setOf("M247")), args.hosting)
     }
 
     @Test
@@ -182,6 +195,15 @@ class CoreModelTest {
         assertEquals(42L, exit.datacenterId)
         assertEquals("Mullvad VPN", exit.providerName)
         assertEquals(0, exit.tier)
+    }
+
+    @Test
+    fun hostingIsAKeyOnlyWhenTheCompanyIsKnown() {
+        assertNull(roundTrip(OneExit.serializer(), ONE_EXIT).hosting)
+        assertNull(roundTrip(OneRelay.serializer(), ONE_RELAY).hosting)
+        fun known(json: String) = json.dropLast(1) + ""","hosting":"DataPacket"}"""
+        assertEquals("DataPacket", roundTrip(OneExit.serializer(), known(ONE_EXIT)).hosting)
+        assertEquals("DataPacket", roundTrip(OneRelay.serializer(), known(ONE_RELAY)).hosting)
     }
 
     @Test
@@ -269,9 +291,10 @@ class CoreModelTest {
     fun connectErrorCodesWithUnknownFallback() {
         val all = listOf(
             "accountExpired", "apiError", "apiRateLimitExceeded", "apiUnreachable", "invalidAccountId", "noInternet",
-            "noLongerSupported", "noRelay", "noSlotsLeft", "notLoggedIn", "other",
+            "noLongerSupported", "noRelay", "noSlotsLeft", "notLoggedIn", "other", "noAllowedServer",
         )
         all.forEach { assertEquals(it, ConnectErrorCode.fromWire(it).wire) }
+        assertEquals(ConnectErrorCode.NoAllowedServer, ConnectErrorCode.fromWire("noAllowedServer"))
         assertEquals(ConnectErrorCode.Unknown, ConnectErrorCode.fromWire("solarFlare"))
         val vpn = CoreJson.decodeFromString(
             VpnStatus.serializer(),

@@ -24,7 +24,7 @@ sealed interface Route {
 enum class LocationSide { Exit, Entry }
 
 /** The pages of Settings. */
-enum class Page { Account, Connection, Dns, SplitTunnel, Advanced, DebugBundle, Appearance, About, Licences }
+enum class Page { Account, Connection, Hosting, Dns, SplitTunnel, Advanced, DebugBundle, Appearance, About, Licences }
 
 /** The bottom navigation destinations, in display order. */
 enum class Tab { Connect, Locations, Settings }

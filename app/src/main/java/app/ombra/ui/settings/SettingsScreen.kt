@@ -78,6 +78,7 @@ fun SettingsScreen(core: CoreSource, editor: SettingsEditor, prefs: UiPrefs, con
         SectionHeader(stringResource(R.string.settings_vpn))
         RowGroup {
             NavRow(stringResource(R.string.settings_connection), { onOpen(Page.Connection) }, supporting = connectionSummary(settings))
+            NavRow(stringResource(R.string.hosting_title), { onOpen(Page.Hosting) }, supporting = hostingSummary(settings.hosting.mark()))
             NavRow(stringResource(R.string.settings_dns), { onOpen(Page.Dns) }, supporting = dnsSummary(settings))
             NavRow(stringResource(R.string.settings_split), { onOpen(Page.SplitTunnel) }, supporting = splitSummary(settings))
             SwitchRow(

@@ -2,6 +2,7 @@ package app.ombra.ipc
 
 import app.ombra.core.model.DnsContentBlock
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.PinnedLocation
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TunnelArgs
@@ -22,6 +23,7 @@ class SettingsTest {
         relay = RelaySelector.Relay("relay-1"),
         mode = TunnelMode.WireguardUdp,
         udpMtu = 1400,
+        hosting = HostingRules(different = true, excludedEntry = setOf("DataPacket", "M247"), excludedExit = setOf("M247")),
         padding = true,
         forceSmallMtu = true,
         dnsBlock = DnsContentBlock(ad = true, tracker = true),
@@ -119,9 +121,29 @@ class SettingsTest {
     }
 
     @Test
+    fun aFileWithoutHostingRulesHasNone() {
+        val stored = IpcJson.decodeFromString(Settings.serializer(), """{"exit":{"country":{"country_code":"SE"}},"mode":"tcpTls"}""")
+        assertEquals(HostingRules(), stored.hosting)
+        assertEquals(false, stored.hosting.isActive)
+        val partial = IpcJson.decodeFromString(Settings.serializer(), """{"hosting":{"different":true}}""")
+        assertEquals(HostingRules(different = true), partial.hosting)
+    }
+
+    @Test
+    fun hostingRulesAreCleanedAndTheirOrderMakesNoPatch() {
+        val settings = Settings(hosting = HostingRules(excludedExit = linkedSetOf("M247", " DataPacket ", ""))).normalized()
+        assertEquals(listOf("DataPacket", "M247"), settings.hosting.excludedExit.toList())
+        val otherOrder = Settings(hosting = HostingRules(excludedExit = linkedSetOf("M247", "DataPacket"))).normalized()
+        assertEquals(emptySet(), otherOrder.patchFrom(settings).keys)
+
+        val patched = Settings().applyPatch(buildJsonObject { put("hosting", IpcJson.parseToJsonElement("""{"excludedEntry":["b","a","b"]}""")) })
+        assertEquals(listOf("a", "b"), patched.hosting.excludedEntry.toList())
+    }
+
+    @Test
     fun tunnelArgsFollowSettings() {
         assertEquals(
-            TunnelArgs(ExitSelector.City("US", "nyc"), RelaySelector.Relay("relay-1"), TunnelMode.WireguardUdp, 1400),
+            TunnelArgs(ExitSelector.City("US", "nyc"), RelaySelector.Relay("relay-1"), TunnelMode.WireguardUdp, 1400, custom.hosting),
             custom.tunnelArgs(),
         )
         assertEquals(TunnelArgs(), Settings().tunnelArgs())

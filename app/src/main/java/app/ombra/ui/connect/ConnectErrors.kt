@@ -16,6 +16,7 @@ val ConnectErrorCode.isFatal: Boolean
         ConnectErrorCode.InvalidAccountId,
         ConnectErrorCode.NoSlotsLeft,
         ConnectErrorCode.NoLongerSupported,
+        ConnectErrorCode.NoAllowedServer,
         ConnectErrorCode.NotLoggedIn,
         ConnectErrorCode.UdpHandshakeFailed,
         -> true
@@ -78,6 +79,12 @@ enum class ErrorFix {
     UseFastestRelay,
     UseFastestExit,
     OpenAccount,
+
+    /** Changes the location choice to one that fits the hosting rules (Settings.withRoute). */
+    UseAllowedLocation,
+
+    /** The screen opens the page of the hosting rules. */
+    OpenHosting,
 }
 
 fun fixFor(error: ConnectErrorCode, state: ConnectUiState): ErrorFix? = when (error) {
@@ -85,8 +92,10 @@ fun fixFor(error: ConnectErrorCode, state: ConnectUiState): ErrorFix? = when (er
     ConnectErrorCode.NoRelay -> when {
         state.relayChosen -> ErrorFix.UseFastestRelay
         state.protocol != Protocol.TcpTls -> ErrorFix.UseTcpTls
+        state.hostingLimitsEntry -> ErrorFix.OpenHosting
         else -> null
     }
+    ConnectErrorCode.NoAllowedServer -> if (state.hostingFix) ErrorFix.UseAllowedLocation else ErrorFix.OpenHosting
     ConnectErrorCode.Other -> if (state.exitGone || state.exitServerChosen) ErrorFix.UseFastestExit else null
     ConnectErrorCode.AccountExpired,
     ConnectErrorCode.InvalidAccountId,

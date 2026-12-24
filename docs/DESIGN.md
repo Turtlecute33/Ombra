@@ -181,6 +181,7 @@ TunnelArgs {
   #[serde(default)] relay: RelaySelector,  // {"any":{}} | {"relay":{"id":..}} | {"country":{"country_code":..}} | {"city":{"country_code":..,"city_code":..}}
   #[serde(default)] mode: TunnelMode,      // "quic" (default) | "tcpTls" | "wireguardUdp"
   #[serde(default)] udp_mtu: Option<u16>,  // JSON "udpMtu"; only for wireguardUdp; default 1280; clamp 1280..=1420
+  #[serde(default)] hosting: HostingRules, // P53: {"different":bool,"excludedEntry":[..],"excludedExit":[..]}; default: no rule
 }
 ```
     - `relay` filters the relay candidates before the race (empty -> `noRelay`).
@@ -205,6 +206,23 @@ P5. WireGuard-over-UDP mode (`mode: wireguardUdp`) with `CreateTunnel::UdpPort`,
     Delete the API tunnel on disconnect (after the data path stops). Persist owned tunnel ids and
     delete leftovers at the next start. Never fall back from QUIC to UDP. Optional fallback from UDP
     to QUIC after a failed handshake is NOT automatic; show an error instead.
+P53. Hosting rules (the later patches P6 to P52 are only in `rust/UPSTREAM.md`; this one changes the
+    JSON contract and the UI). Each entry relay and each exit is at a hosting company. One company
+    that hosts the two hops can see the two ends of a connection, so the user can demand different
+    companies for the two hops and can exclude companies from each hop.
+    - Data: `hosting_table.rs`, written by `scripts/update-hosting.zsh` before each release from the
+      public Mullvad server list (exit: the block of the host name, `us-nyc-wg-3`) and from the IPv4
+      prefixes that the relay networks announce (RIPEstat). No request at run time. The Obscura API
+      gives no hosting field.
+    - Predicate, the same in Rust and Kotlin: `hop_ok(company, excluded)` = `excluded` is empty, or the
+      company is known and not in it. `allows(entry, exit)` = `hop_ok` for each hop, and with
+      `different` the two companies are known and not equal. So a server with no known company is
+      refused only on a hop that a rule touches (fail closed), and no rule changes nothing.
+    - Rust enforces: relays without an allowed exit get no handshake, only allowed exits reach the
+      exit selection, and a last check after `CreateTunnel` uses the address that carries the tunnel.
+      No pair gives the connect error `noAllowedServer`. A live tunnel that obeys new rules stays up.
+    - Rust adds `"hosting": "<company>"` to each exit and relay that it gives to Kotlin, when the
+      company is known. Kotlin has no table.
 
 Each patch needs Rust unit tests for new serde shapes and selection logic; `cargo test` on the host
 must pass, and `cargo clippy` must have no new warnings.
@@ -261,6 +279,10 @@ interface IResultCallback { oneway void onResult(String okJson, String errorCode
   background restriction). Only the :vpn process can read these.
 - New connect error code `udpHandshakeFailed` (P5): Speed mode got no WireGuard handshake in about
   5 s. The UI offers "Switch to Stealth".
+- New connect error code `noAllowedServer` (P53): the hosting rules leave no entry relay and exit
+  pair, or the API answered with a server that breaks them. The UI shows it at once and offers "Use
+  an allowed location" when another location fits the rules, else the page "Hosting providers". The
+  notification shows it as a problem, because Rust's retries cannot fix it.
 - Every binder entry point checks `Binder.getCallingUid() == Process.myUid()`.
 
 ## 7. Settings (owned by `:vpn`)
@@ -273,6 +295,7 @@ App-level settings are the source of truth. Rust config is reset by login and lo
 Settings(
   exit: ExitSelector = any, relay: RelaySelector = any,
   mode: TunnelMode = quic, udpMtu: Int = 1280,
+  hosting: HostingRules = no rule,       // {different, excludedEntry, excludedExit} -> TunnelArgs.hosting (P53)
   padding: Boolean = true, forceSmallMtu: Boolean = false,  // Stealth with padding is the main mode
   dnsBlock: DnsContentBlock = all false,
   customDns: List<String> = [],          // when not empty, Kotlin replaces the tunnel DNS in ffiSetNetworkConfig
@@ -321,7 +344,14 @@ Screens (bottom navigation with 3 destinations: Connect, Locations, Settings):
    entry or exit to choose. A rotate button on the exit row makes the next server of the same city
    (by id) the exit choice; it shows when the exit is one known server (in use or chosen) and its
    city has another one. It does not change the city. The choice is stored, so the exit stays after
-   a reconnect. The first tap shows a dialog that explains the button (once, `UiPrefs`).
+   a reconnect. The first tap shows a dialog that explains the button (once, `UiPrefs`). With hosting
+   rules, it uses only servers that the rules allow together with the entry relay in use.
+   Hosting rules (P53): only while a rule is on, the card has one more row under "Internet" with the
+   rules in one line ("Different hosting providers", "2 hosting providers excluded"); a tap opens the
+   page. The text comes from the tunnel arguments that the core reports while it connects or is
+   connected, else from the settings. While connected with a rule on, the two hops show their hosting
+   company after the country (nothing when it is not known), not the exit operator. Without a rule
+   the screen is the same as before P53.
    Live row: download and upload rate, latency, protocol, session time.
    Transient errors (`other` during retries, `noInternet` during a reconnect) show only if they last
    more than about 5 s. Clear actionable text for every `connectError`.
@@ -332,11 +362,25 @@ Screens (bottom navigation with 3 destinations: Connect, Locations, Settings):
 3. **Locations**: tabs or a switch for Exit / Entry. Search, pinned on top, "Fastest" (any), countries
    that expand to cities, and cities that expand to single servers (show `datacenter_id`, provider).
    Pin by long press or a trailing icon. Flags from regional-indicator emoji.
+   A server row shows its hosting company when it is known. With hosting rules (P53), a country,
+   city or server that no route can use is dimmed, says "Excluded by your hosting rules" and does not
+   react to a tap; "Fastest" always reacts. A choice that fits the rules only with a different choice
+   on the other side asks first ("Change the entry relay too?") and then stores the two sides together.
 4. **Settings** (grouped, short descriptions under each item):
    - Account card (status, days left, add time -> link in the default browser only, never a chooser, account number reveal/copy with
      `ClipDescription.EXTRA_IS_SENSITIVE`, log out, delete account with strong confirmation).
    - Connection: protocol (Stealth QUIC / Speed WireGuard UDP / TCP-TLS for restrictive networks),
      packet padding (state the real cost), small-MTU compatibility, UDP MTU, auto-connect on launch.
+   - Hosting providers (P53): one switch "Different providers for entry and exit", then for the entry
+     relay and for the exit one switch for each hosting company of the loaded lists, with its number
+     of servers (on = the hop can use it). One function (`ui/settings/Hosting.kt` `withRoute`) keeps
+     the rules and the location choice free of clashes: a stricter rule is stored only when an entry
+     relay and exit pair stays possible. When it stays possible only with another location, a dialog
+     asks first and the rule and the location change together (a chosen server changes to its city,
+     else to Fastest). A switch that would take the last pair away is disabled ("Needed: no route is
+     left without it"), so the user cannot exclude all providers. A looser rule always applies. A note
+     gives the number of servers with no known company. If new server lists leave no pair, the page
+     shows a notice with "Allow all providers".
    - Kill switch: show `isAlwaysOn` / `isLockdownEnabled` state; button to system VPN settings.
    - DNS: content blocking (6 categories, only on Mullvad exits), custom DNS servers, use system DNS
      (expert, with warning), Private DNS warning when strict mode is active.
@@ -443,6 +487,13 @@ Android side:
   TLS of the core trusts only the roots in `webpki-roots`, so an old root list stays in the app until
   a crate update (OMBRA-SEC-001, OMBRA-SEC-005).
 - Clipboard: sensitive flag; clear after 60 s when possible.
+- Hosting rules (P53): the table of hosting companies is part of the Rust core. The app makes no
+  request for it, and no new host is in the list of the README. Only `scripts/update-hosting.zsh` on the
+  build computer contacts `api.mullvad.net` and `stat.ripe.net`, with no parameter that identifies the
+  sender. The rules fail closed: an unknown company does not pass a rule, and Rust enforces the rules
+  also for a start from the tile, always-on or a restart. The texts say "different providers" and
+  "excluded" and state that the names can be out of date: an address prefix names the network, which
+  is not always the owner of the machine, and the table is as old as the release.
 - Referral (owner decision 2026-10-28): the Create screen has a switch, on by default, "Use the
   referral of the Ombra developer". With it on, `:vpn` sends `apiUseReferralCode` (P16) with
   `CoreController.REFERRAL_CODE` after the new account logs in, in the background. A failure only goes
@@ -488,6 +539,8 @@ Android side:
 - Contract: the Rust test `kotlin_contract_test.rs` writes `app/src/test/resources/core-contract.json`
   from Rust values; `CoreContractTest` checks that Kotlin encodes the same commands and decodes every
   result without losing a field. A change of a shape on either side fails one of the two tests.
+  The fixture also holds the truth table of the hosting predicate (P53): Rust writes the result for
+  each rule and pair of companies, and Kotlin must give the same result.
 - Instrumented smoke test on the emulator AVD (API 37, 16 KB pages): the `:vpn` process loads the
   `.so`, `initialize` works, `getStatus` returns a not-logged-in status.
 - Instrumented IPC test: `StatePushProbeTest` receives 2000 exits and 300 relays from another

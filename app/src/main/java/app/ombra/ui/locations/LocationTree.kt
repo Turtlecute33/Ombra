@@ -25,6 +25,8 @@ data class Server(
     val tier: Int? = null,
     /** Relay address; null for exits. */
     val address: String? = null,
+    /** The hosting company; null when not known. */
+    val hosting: String? = null,
 )
 
 fun OneExit.toServer() = Server(
@@ -35,9 +37,11 @@ fun OneExit.toServer() = Server(
     provider = providerName.ifBlank { null },
     datacenterId = datacenterId,
     tier = tier,
+    hosting = hosting?.ifBlank { null },
 )
 
-fun OneRelay.toServer() = Server(id, countryCode, cityCode, cityName, address = ipV4.ifBlank { null })
+fun OneRelay.toServer() =
+    Server(id, countryCode, cityCode, cityName, address = ipV4.ifBlank { null }, hosting = hosting?.ifBlank { null })
 
 @Immutable
 data class CityGroup(val countryCode: String, val code: String, val name: String, val servers: List<Server>)
@@ -180,6 +184,8 @@ data class CountryRow(
     override val selected: Boolean,
     val inUse: Boolean,
     override val position: GroupPosition,
+    /** The hosting rules refuse every server of this place (see [Picker.usable]). */
+    val blocked: Boolean = false,
 ) : ItemRow {
     override val key: String get() = countryKey(code)
 }
@@ -197,6 +203,7 @@ data class CityRow(
     val pinned: Boolean?,
     val pinnedSection: Boolean,
     override val position: GroupPosition,
+    val blocked: Boolean = false,
 ) : ItemRow {
     override val key: String get() = (if (pinnedSection) "p" else "") + cityKey(countryCode, code)
 }
@@ -209,6 +216,7 @@ data class ServerRow(
     val pinned: Boolean?,
     val pinnedSection: Boolean,
     override val position: GroupPosition,
+    val blocked: Boolean = false,
 ) : ItemRow {
     override val key: String get() = (if (pinnedSection) "p" else "") + "s:${server.id}"
 }
@@ -239,6 +247,8 @@ data class Picker(
     val pinCities: Boolean = true,
     /** Server of the live tunnel on this side. */
     val inUseId: String? = null,
+    /** Which servers can be part of a route under the hosting rules; null without a rule. */
+    val usable: ((Server) -> Boolean)? = null,
 )
 
 /**
@@ -270,6 +280,8 @@ private class RowBuilder(private val countries: List<CountryGroup>, private val 
         }
     }
 
+    private fun isBlocked(servers: Sequence<Server>): Boolean = picker.usable?.let { usable -> servers.none(usable) } ?: false
+
     private fun isOpen(key: String): Boolean = (key in unfolded) != (key in picker.toggled)
 
     private fun countryRows(country: CountryGroup): List<ItemRow> {
@@ -286,6 +298,7 @@ private class RowBuilder(private val countries: List<CountryGroup>, private val 
             selected = picker.choice == Choice.Country(country.code),
             inUse = inUseCity?.countryCode == country.code,
             position = GroupPosition.Middle,
+            blocked = isBlocked(country.cities.asSequence().flatMap { it.servers }),
         )
         return if (open) listOf(row) + shown.flatMap { cityRows(it, pinnedSection = false) } else listOf(row)
     }
@@ -303,6 +316,7 @@ private class RowBuilder(private val countries: List<CountryGroup>, private val 
             pinned = if (picker.pinCities) Choice.City(city.countryCode, city.code) in picker.pins else null,
             pinnedSection = pinnedSection,
             position = GroupPosition.Middle,
+            blocked = isBlocked(city.servers.asSequence()),
         )
         return if (open) listOf(row) + city.servers.map { serverRow(it, pinnedSection = false) } else listOf(row)
     }
@@ -314,6 +328,7 @@ private class RowBuilder(private val countries: List<CountryGroup>, private val 
         pinned = if (picker.pinCities) null else Choice.Server(server.id) in picker.pins,
         pinnedSection = pinnedSection,
         position = GroupPosition.Middle,
+        blocked = isBlocked(sequenceOf(server)),
     )
 
     /** Pins whose city or server is not in the list (any more) show nothing. */

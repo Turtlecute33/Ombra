@@ -37,10 +37,13 @@ fun connectErrorText(error: ConnectErrorCode, state: ConnectUiState): Int = when
     ConnectErrorCode.ApiRateLimitExceeded -> R.string.error_api_rate_limit
     ConnectErrorCode.ApiUnreachable -> R.string.error_api_unreachable
     ConnectErrorCode.InvalidAccountId -> R.string.error_invalid_account
+    ConnectErrorCode.NoAllowedServer ->
+        if (state.hostingFix) R.string.error_no_allowed_server_location else R.string.error_no_allowed_server
     ConnectErrorCode.NoInternet -> R.string.error_no_internet
     ConnectErrorCode.NoLongerSupported -> R.string.error_no_longer_supported
     ConnectErrorCode.NoRelay -> when {
         state.relayChosen -> R.string.error_no_relay_chosen
+        state.hostingLimitsEntry -> R.string.error_no_relay_hosting
         state.protocol == Protocol.TcpTls -> R.string.error_no_relay_tcp
         else -> R.string.error_no_relay
     }
@@ -62,6 +65,8 @@ fun fixLabel(fix: ErrorFix): Int = when (fix) {
     ErrorFix.UseFastestRelay -> R.string.fix_use_fastest_relay
     ErrorFix.UseFastestExit -> R.string.fix_use_fastest_exit
     ErrorFix.OpenAccount -> R.string.fix_open_account
+    ErrorFix.UseAllowedLocation -> R.string.fix_use_allowed_location
+    ErrorFix.OpenHosting -> R.string.fix_open_hosting
 }
 
 @StringRes

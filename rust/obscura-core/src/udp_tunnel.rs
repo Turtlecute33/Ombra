@@ -16,7 +16,7 @@ use obscuravpn_api::types::{WgClientConfig, WgServerConfig};
 use obscuravpn_api::{Client, ClientError};
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -66,6 +66,19 @@ pub fn handshake_retry_delay(failures: u32) -> Duration {
     FIRST_RETRY_DELAY.saturating_mul(1 << doublings).min(MAX_RETRY_DELAY)
 }
 
+/// The address that the packets of the tunnel go to. The relay sockets are IPv4 only, as in the other modes
+/// (`net::new_udp`). The hosting rules check this address too (Ombra patch P53).
+pub fn endpoint(server: &WgServerConfig) -> Result<SocketAddrV4, NetworkConfigError> {
+    server
+        .endpoints
+        .iter()
+        .find_map(|endpoint| match endpoint {
+            SocketAddr::V4(endpoint) => Some(*endpoint),
+            SocketAddr::V6(_) => None,
+        })
+        .ok_or(NetworkConfigError::NoIpv4Endpoint)
+}
+
 /// Starts the data path of a Speed mode tunnel from the config that the API gave for it: the WireGuard handshake with
 /// the exit through the relay port, then the first liveness pong. No API call.
 pub async fn connect(
@@ -76,15 +89,7 @@ pub async fn connect(
     network_interface: Option<&NetworkInterface>,
 ) -> Result<(QuicWgConn, TunnelNetworkConfig), TunnelConnectError> {
     let network_config = TunnelNetworkConfig::from_udp(client, server, tunnel_mtu(udp_mtu))?;
-    // The relay sockets are IPv4 only, as in the other modes (`net::new_udp`).
-    let endpoint = server
-        .endpoints
-        .iter()
-        .find_map(|endpoint| match endpoint {
-            SocketAddr::V4(endpoint) => Some(*endpoint),
-            SocketAddr::V6(_) => None,
-        })
-        .ok_or(NetworkConfigError::NoIpv4Endpoint)?;
+    let endpoint = endpoint(server)?;
     let exit_public_key = PublicKey::from(server.wg_pubkey.0);
     let conn = QuicWgConn::connect_udp(
         endpoint,

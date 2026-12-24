@@ -28,6 +28,8 @@ pub enum ConnectErrorCode {
     ApiRateLimitExceeded,
     ApiUnreachable,
     InvalidAccountId,
+    /// Ombra patch P53: the hosting rules leave no relay and exit pair, or the API answered with a server that breaks them.
+    NoAllowedServer,
     NoInternet,
     NoLongerSupported,
     NoRelay,
@@ -88,6 +90,7 @@ impl From<&TunnelConnectError> for ConnectErrorCode {
                     }
                 },
             },
+            TunnelConnectError::NoAllowedServer => Self::NoAllowedServer,
             TunnelConnectError::NoInternet => Self::NoInternet,
             TunnelConnectError::UdpHandshakeFailed => Self::UdpHandshakeFailed,
             TunnelConnectError::RelaySelection(RelaySelectionError::NoSuccess | RelaySelectionError::NoMatchingRelay) => Self::NoRelay,
@@ -115,6 +118,9 @@ pub enum TunnelConnectError {
     InvalidTunnelId,
     #[error("could not construct network config: {0}")]
     NetworkConfig(#[from] NetworkConfigError),
+    /// Ombra patch P53.
+    #[error("no relay and exit pair fits the hosting rules")]
+    NoAllowedServer,
     #[error("No matching exit.")]
     NoExit,
     #[error("No internet.")]
@@ -223,5 +229,13 @@ mod tests {
         assert_eq!(code, ConnectErrorCode::UdpHandshakeFailed);
         assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!("udpHandshakeFailed"));
         assert_eq!(code.as_static_str(), "udpHandshakeFailed");
+    }
+
+    #[test]
+    fn hosting_rules_without_a_pair_have_their_own_code() {
+        let code = ConnectErrorCode::from(&TunnelConnectError::NoAllowedServer);
+        assert_eq!(code, ConnectErrorCode::NoAllowedServer);
+        assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!("noAllowedServer"));
+        assert_eq!(code.as_static_str(), "noAllowedServer");
     }
 }

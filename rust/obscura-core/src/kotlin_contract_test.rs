@@ -25,6 +25,7 @@ use crate::{
     config::{PinnedLocation, feature_flags::FeatureFlags},
     errors::ConnectErrorCode,
     exit_selection::ExitSelector,
+    hosting::HostingRules,
     local_network::tunnel_routes,
     manager::{ManagerTrafficStats, Status, TunnelArgs, TunnelMode, VpnStatus},
     manager_cmd::{ManagerCmd, ManagerCmdErrorCode, ManagerCmdOk},
@@ -71,7 +72,8 @@ fn one_relay() -> OneRelay {
         city_code: city("DE", "fra"),
         city_name: "Frankfurt".into(),
         preferred_exits: vec![RelayPreferredExit { id: "FRA-001".into() }],
-        ip_v4: "192.0.2.10".parse().unwrap(),
+        // At `Test B` (`hosting.rs`), so that the results have the hosting label of a relay.
+        ip_v4: "198.51.100.7".parse().unwrap(),
         ports: vec![443, 8443],
         tls_cert: vec![0x30, 0x82, 0x01, 0xb3],
     }
@@ -91,6 +93,7 @@ fn speed_tunnel_args() -> TunnelArgs {
         relay: RelaySelector::City { city_code: city("DE", "fra") },
         mode: TunnelMode::WireguardUdp,
         udp_mtu: Some(1400),
+        hosting: HostingRules { different: true, excluded_exit: ["M247".to_owned()].into(), ..Default::default() },
     }
 }
 
@@ -181,6 +184,7 @@ fn all_connect_error_codes() -> Vec<ConnectErrorCode> {
         ApiRateLimitExceeded,
         ApiUnreachable,
         InvalidAccountId,
+        NoAllowedServer,
         NoInternet,
         NoLongerSupported,
         NoRelay,
@@ -192,8 +196,8 @@ fn all_connect_error_codes() -> Vec<ConnectErrorCode> {
     // A new variant fails to compile here: add it to the list above too.
     for code in &all {
         match code {
-            AccountExpired | ApiError | ApiRateLimitExceeded | ApiUnreachable | InvalidAccountId | NoInternet | NoLongerSupported | NoRelay
-            | NoSlotsLeft | NotLoggedIn | Other | UdpHandshakeFailed => {}
+            AccountExpired | ApiError | ApiRateLimitExceeded | ApiUnreachable | InvalidAccountId | NoAllowedServer | NoInternet
+            | NoLongerSupported | NoRelay | NoSlotsLeft | NotLoggedIn | Other | UdpHandshakeFailed => {}
         }
     }
     all
@@ -324,6 +328,7 @@ fn commands() -> Vec<(&'static str, ManagerCmd)> {
                     relay: RelaySelector::Relay { id: "relay-1".into() },
                     mode: TunnelMode::TcpTls,
                     udp_mtu: None,
+                    hosting: HostingRules::default(),
                 }),
                 active: None,
             },
@@ -400,6 +405,28 @@ fn enums() -> Value {
     })
 }
 
+/// The truth table of the hosting rules (Ombra patch P53), with `allowed` from the predicate of the core. Kotlin has the
+/// same predicate and checks it against each row.
+fn hosting_table() -> Vec<Value> {
+    const COMPANIES: [Option<&str>; 3] = [Some("A"), Some("B"), None];
+    let set = |name: Option<&str>| name.map(str::to_owned).into_iter().collect();
+    let mut rows = Vec::new();
+    for different in [false, true] {
+        for excluded_entry in [None, Some("A")] {
+            for excluded_exit in [None, Some("B")] {
+                let rules = HostingRules { different, excluded_entry: set(excluded_entry), excluded_exit: set(excluded_exit) };
+                for entry in COMPANIES {
+                    for exit in COMPANIES {
+                        let allowed = rules.allows(entry, exit);
+                        rows.push(json!({"rules": rules, "entry": entry, "exit": exit, "allowed": allowed}));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 fn fixture() -> Value {
     let commands: Map<String, Value> = commands()
         .into_iter()
@@ -410,6 +437,7 @@ fn fixture() -> Value {
         "about": "Written by rust/obscura-core/src/kotlin_contract_test.rs, read by CoreContractTest.kt. Do not edit.",
         "commands": commands,
         "enums": enums(),
+        "hosting": hosting_table(),
         "results": results,
     })
 }
@@ -437,6 +465,13 @@ fn kotlin_contract_fixture_is_current() {
             "{section}"
         );
     }
+    assert_eq!(fixture["hosting"].as_array().unwrap().len(), 72);
+    assert_eq!(
+        stored["hosting"],
+        fixture["hosting"],
+        "hosting changed: write {} again (see the top of this file)",
+        path.display()
+    );
 }
 
 #[test]

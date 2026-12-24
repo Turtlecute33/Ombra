@@ -45,6 +45,7 @@ import app.ombra.ui.settings.ConnectionScreen
 import app.ombra.ui.settings.ConsoleScreen
 import app.ombra.ui.settings.DebugBundleScreen
 import app.ombra.ui.settings.DnsScreen
+import app.ombra.ui.settings.HostingScreen
 import app.ombra.ui.settings.LicenceTextScreen
 import app.ombra.ui.settings.LicencesScreen
 import app.ombra.ui.settings.SettingsScreen
@@ -104,6 +105,7 @@ fun MainShell(core: CoreSource, editor: SettingsEditor, tunnel: TunnelControl, p
                             onChooseExit = { nav.select(Route.Locations(LocationSide.Exit)) },
                             // Back from Account returns to the error on Connect (UI-UX-6).
                             onOpenAccount = { nav.push(Route.SettingsPage(Page.Account)) },
+                            onOpenHosting = { nav.push(Route.SettingsPage(Page.Hosting)) },
                             contentPadding = padding,
                         )
                     }
@@ -118,6 +120,7 @@ fun MainShell(core: CoreSource, editor: SettingsEditor, tunnel: TunnelControl, p
                         when (route.page) {
                             Page.Account -> AccountScreen(core, onBack = nav::back)
                             Page.Connection -> ConnectionScreen(core, editor, onBack = nav::back)
+                            Page.Hosting -> HostingScreen(core, editor, onBack = nav::back)
                             Page.Dns -> DnsScreen(core, editor, onBack = nav::back)
                             Page.SplitTunnel -> SplitTunnelScreen(core, editor, onBack = nav::back)
                             Page.Advanced -> AdvancedScreen(

@@ -70,6 +70,7 @@ fun ConnectScreen(
     onChooseEntry: () -> Unit,
     onChooseExit: () -> Unit,
     onOpenAccount: () -> Unit,
+    onOpenHosting: () -> Unit,
     contentPadding: PaddingValues,
 ) {
     val vm = viewModel { ConnectViewModel(core, editor) }
@@ -144,7 +145,13 @@ fun ConnectScreen(
                         Messages(
                             state = state,
                             startProblem = startProblem,
-                            onFix = { fix -> if (fix == ErrorFix.OpenAccount) onOpenAccount() else vm.apply(fix) },
+                            onFix = { fix ->
+                                when (fix) {
+                                    ErrorFix.OpenAccount -> onOpenAccount()
+                                    ErrorFix.OpenHosting -> onOpenHosting()
+                                    else -> vm.apply(fix)
+                                }
+                            },
                             onRetry = connect,
                             onOpenVpnSettings = { openExternal(context, Intent(AndroidSettings.ACTION_VPN_SETTINGS)) },
                             onOpenAccount = onOpenAccount,
@@ -171,6 +178,8 @@ fun ConnectScreen(
                             } else {
                                 { if (prefs.rotateExitExplained) vm.rotateExit() else explainRotate = true }
                             },
+                            hosting = state.hosting,
+                            onHostingClick = onOpenHosting,
                         )
                     }
                     // Outside spacedBy: the gap is inside the animated content, so it grows with the card.

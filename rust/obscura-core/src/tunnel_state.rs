@@ -17,6 +17,7 @@ use crate::config::{LocalNetworkAccess, TailscaleBypass, WireGuardBypass};
 use crate::errors::{ErrorAt, TunnelConnectError};
 use crate::exit_selection::ExitSelectionState;
 use crate::handover::Handover;
+use crate::hosting;
 use crate::manager::ManagerTrafficStats;
 use crate::net::NetworkInterface;
 use crate::network_config::{DnsContentBlock, OsNetworkConfig, TunnelNetworkConfig};
@@ -250,6 +251,8 @@ impl TunnelState {
                 // This is the right time for key rotations without unnecessarily rotating keys of permanently unused devices.
                 client_state.rotate_wireguard_key_if_required()
             }
+
+            adopt_hosting_rules(&tunnel_state, &target_state);
 
             // A tunnel with the same args that broke or must reconnect for a new network (Handover::Reconnect).
             let connected_with_same_args = matches!(&*tunnel_state.borrow(), TunnelState::Connected { args, relay_transport, .. }
@@ -577,6 +580,25 @@ impl TunnelState {
     }
 }
 
+/// When the target args differ from the args of a live tunnel only in the hosting rules, and the tunnel obeys the new
+/// rules, it gets them and stays (Ombra patch P53). The loop then sees the same args, as after a change of only the DNS
+/// setting. A tunnel that breaks the new rules keeps its old args, so the loop connects again at once.
+fn adopt_hosting_rules(tunnel_state: &Sender<TunnelState>, target: &TargetState) {
+    let Some(target_args) = &target.tunnel_args else { return };
+    tunnel_state.send_if_modified(|tunnel_state| {
+        let TunnelState::Connected { args, relay, exit, .. } = tunnel_state else {
+            return false;
+        };
+        let new_args = TunnelArgs { hosting: target_args.hosting.clone(), ..args.clone() };
+        if new_args == *args || new_args != *target_args || !new_args.hosting.allows(hosting::of_relay(relay), hosting::of_exit(exit)) {
+            return false;
+        }
+        tracing::info!(message_id = "7KVVnbRD", hosting =? new_args.hosting, "the live tunnel obeys the new hosting rules and stays");
+        *args = new_args;
+        true
+    });
+}
+
 /// When the target differs from the connected tunnel only in the network interface, the tunnel moves to the new network
 /// or keeps going (`Handover`), and then matches the target. Otherwise, or when the move fails, nothing changes, so the
 /// caller connects again. Returns true when the tunnel moved to a new socket.
@@ -689,6 +711,7 @@ async fn poll_until_change<O>(watch: &mut Receiver<ClientState>, target_state: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hosting::HostingRules;
     use crate::os::os_trait::RecordingOs;
     use crate::positive_u31::PositiveU31;
     use crate::test_relay::{LossyPath, SpeedSetup, wait_until};
@@ -967,6 +990,61 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Ombra patch P53: new hosting rules that the live tunnel obeys keep it. Rules that it breaks end it at once, and
+    /// without another pair the state shows `noAllowedServer`. The relay is at `Test A`, the exit at `Test B`.
+    #[tokio::test]
+    async fn a_live_tunnel_that_obeys_new_hosting_rules_stays() {
+        let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+        let mut tunnel_state = TunnelState::new(setup.client_state.clone(), Arc::new(RecordingOs::default()));
+        let tunnel_id = connect_speed_tunnel(&setup, &mut tunnel_state).await;
+        let conn = tunnel_state.borrow().get_conn().unwrap();
+        let set_args = |args: TunnelArgs| setup.client_state.set_tunnel_target_state(Some(args), None);
+
+        for hosting in [
+            HostingRules::for_test(true, &["Test B"], &["Test A"]),
+            HostingRules::default(),
+            HostingRules::for_test(false, &["another"], &["another"]),
+        ] {
+            let args = TunnelArgs { hosting, ..setup.args.clone() };
+            set_args(args.clone());
+            let has_rules = |state: &TunnelState| matches!(state, TunnelState::Connected { args: live, .. } if *live == args);
+            timeout(Duration::from_secs(5), tunnel_state.wait_for(has_rules)).await.unwrap().unwrap();
+        }
+        // The tunnel still forwards: longer than the debounce of a reconnect.
+        sleep(Duration::from_millis(1500)).await;
+        let same_conn = tunnel_state.borrow().get_conn().is_some_and(|current| Arc::ptr_eq(&current, &conn));
+        assert!(same_conn, "the tunnel connected again");
+        assert_eq!(setup.api.tunnel_ids("POST").len(), 1);
+        assert!(setup.api.deleted_tunnel_ids().is_empty());
+
+        // A change of the rules with another change connects again.
+        let mut args = TunnelArgs { hosting: HostingRules::for_test(true, &[], &[]), udp_mtu: Some(1380), ..setup.args.clone() };
+        set_args(args.clone());
+        let new_tunnel =
+            |state: &TunnelState| matches!(state, TunnelState::Connected { tunnel_id: id, args: live, .. } if *id != tunnel_id && *live == args);
+        timeout(Duration::from_secs(10), tunnel_state.wait_for(new_tunnel))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(setup.api.tunnel_ids("POST").len(), 2);
+
+        drop(conn);
+        args.hosting = HostingRules::for_test(true, &[], &["Test B"]);
+        set_args(args);
+        let refused = |state: &TunnelState| {
+            matches!(
+                state,
+                TunnelState::Connecting { connect_error: Some(ErrorAt { error: TunnelConnectError::NoAllowedServer, .. }), .. }
+            )
+        };
+        timeout(Duration::from_secs(5), tunnel_state.wait_for(refused)).await.unwrap().unwrap();
+        assert_eq!(setup.api.tunnel_ids("POST").len(), 2, "no tunnel for a pair that the rules refuse");
+        wait_until("the tunnel that breaks the rules is deleted", || {
+            setup.api.deleted_tunnel_ids().len() == 2
+        })
+        .await;
     }
 
     /// Ombra patch P4 (D2): when the relay ignores the new address, a new API tunnel replaces the old one within a few

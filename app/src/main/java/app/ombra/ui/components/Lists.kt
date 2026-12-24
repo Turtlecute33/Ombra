@@ -208,4 +208,5 @@ fun RadioRow(title: String, selected: Boolean, onClick: () -> Unit, modifier: Mo
     }
 }
 
-private const val DISABLED_ALPHA = 0.38f
+/** Of a row that ignores taps. */
+const val DISABLED_ALPHA = 0.38f

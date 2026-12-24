@@ -13,6 +13,7 @@ import app.ombra.data.CoreSource
 import app.ombra.data.SettingsEditor
 import app.ombra.data.trafficStats
 import app.ombra.ipc.Settings
+import app.ombra.ui.settings.withRoute
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -82,7 +83,11 @@ class ConnectViewModel(
             ErrorFix.UseTcpTls -> { s -> s.copy(mode = TunnelMode.TcpTls) }
             ErrorFix.UseFastestRelay -> { s -> s.copy(relay = RelaySelector.Any) }
             ErrorFix.UseFastestExit -> { s -> s.copy(exit = ExitSelector.Any) }
-            ErrorFix.OpenAccount -> return
+            // The lists of the moment when the change is applied.
+            ErrorFix.UseAllowedLocation -> { s ->
+                s.withRoute(core.exits.value?.value?.exits.orEmpty(), core.relays.value?.value.orEmpty()) ?: s
+            }
+            ErrorFix.OpenAccount, ErrorFix.OpenHosting -> return
         }
         store(change)
     }

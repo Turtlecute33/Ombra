@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.VpnStatus
 import app.ombra.data.CoreRequestException
 import app.ombra.data.CoreSource
@@ -14,6 +16,12 @@ import app.ombra.ipc.Request
 import app.ombra.ipc.Settings
 import app.ombra.ui.components.countryName
 import app.ombra.ui.nav.LocationSide
+import app.ombra.ui.settings.SideMove
+import app.ombra.ui.settings.companies
+import app.ombra.ui.settings.movesTo
+import app.ombra.ui.settings.routeBlocked
+import app.ombra.ui.settings.usable
+import app.ombra.ui.settings.withRoute
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,6 +59,10 @@ data class LocationsUiState(
     val status: ListStatus = ListStatus.Missing,
 )
 
+/** The [choice] for [side] fits the hosting rules only with [move], a change of the other side. The user must confirm it. */
+@Immutable
+data class ChoiceQuestion(val side: LocationSide, val choice: Choice, val move: SideMove)
+
 /**
  * The exit and entry relay picker. A choice is stored in the settings at once; while connected,
  * the core then reconnects with it. Nothing here calls the network unless the user asks to load
@@ -78,6 +90,10 @@ class LocationsViewModel(
 
     /** Code of the last failed request (see [app.ombra.ui.requestErrorText]). */
     var errorCode by mutableStateOf<String?>(null)
+        private set
+
+    /** Here and not in the screen, so that it survives a rotation. */
+    var question by mutableStateOf<ChoiceQuestion?>(null)
         private set
 
     // Shared, so that a side switch does not group and sort the full list again (PERF-HARDENING-4).
@@ -115,13 +131,51 @@ class LocationsViewModel(
         all + (side to if (key in keys) keys - key else keys + key)
     }
 
-    /** Stores [choice] for the current side; [onDone] runs once the core has it. */
+    /**
+     * Stores [choice] for the current side; [onDone] runs once the core has it. When the hosting rules
+     * allow it only with a change of the other side, it becomes the [question].
+     */
     fun choose(choice: Choice, onDone: () -> Unit) {
         val side = sideState.value
-        launchRequest {
-            editor.update { it.withChoice(side, choice) }
-            onDone()
+        val next = editor.settings.value?.withChoice(side, choice)
+        val exits = core.exits.value?.value?.exits
+        val relays = core.relays.value?.value
+        if (next != null && next.routeBlocked(exits, relays)) {
+            val moved = next.withRoute(exits.orEmpty(), relays.orEmpty(), keep = side)
+            if (moved != null) {
+                question = ChoiceQuestion(side, choice, next.movesTo(moved, exits.orEmpty(), relays.orEmpty()).single())
+                return
+            }
+            // A blocked place. Fastest is never one: with no route at all it can still replace a choice.
+            if (choice != Choice.Fastest) return
         }
+        store({ it.withChoice(side, choice) }, onDone)
+    }
+
+    /** Yes to the [question]: both sides change in one update. */
+    fun confirm(onDone: () -> Unit) {
+        val asked = question ?: return
+        question = null
+        val exits = core.exits.value?.value?.exits.orEmpty()
+        val relays = core.relays.value?.value.orEmpty()
+        val next = editor.settings.value?.withChoice(asked.side, asked.choice) ?: return
+        // New lists can change the answer while the question is open. Without a route the place is dimmed now.
+        val moved = next.withRoute(exits, relays, keep = asked.side) ?: return
+        val move = next.movesTo(moved, exits, relays).singleOrNull()
+        if (move != null && move != asked.move) {
+            question = asked.copy(move = move)
+            return
+        }
+        store({ settings ->
+            // The lists of the moment when the change is applied. Without a route nothing changes.
+            settings.withChoice(asked.side, asked.choice)
+                .withRoute(core.exits.value?.value?.exits.orEmpty(), core.relays.value?.value.orEmpty(), keep = asked.side)
+                ?: settings
+        }, onDone)
+    }
+
+    fun dismiss() {
+        question = null
     }
 
     fun togglePin(choice: Choice) {
@@ -152,8 +206,14 @@ class LocationsViewModel(
         val inUseId = core.status.map { status ->
             (status?.vpnStatus as? VpnStatus.Connected)?.let { if (side == LocationSide.Exit) it.exit.id else it.relay.id }
         }.distinctUntilChanged()
-        val picker = combine(queryState, toggled, editor.settings, inUseId) { query, toggled, settings, inUse ->
+        val otherCompanies = if (side == LocationSide.Exit) {
+            core.relays.map { list -> list?.value?.let(RelaySelector.Any::companies) }
+        } else {
+            core.exits.map { list -> list?.value?.exits?.let(ExitSelector.Any::companies) }
+        }.distinctUntilChanged()
+        val picker = combine(queryState, toggled, editor.settings, inUseId, otherCompanies) { query, toggled, settings, inUse, others ->
             val chosen = settings ?: Settings()
+            val rules = chosen.hosting
             Picker(
                 query = query,
                 toggled = toggled.getValue(side),
@@ -161,10 +221,16 @@ class LocationsViewModel(
                 pins = chosen.pins(side),
                 pinCities = side == LocationSide.Exit,
                 inUseId = inUse,
+                usable = if (rules.isActive) { server -> rules.usable(side, server.hosting, others) } else null,
             )
         }
         val tree = if (side == LocationSide.Exit) exitTree else relayTree
         return combine(tree, picker) { countries, current -> uiState(side, countries, current) }
+    }
+
+    private fun store(change: (Settings) -> Settings, onDone: () -> Unit) = launchRequest {
+        editor.update(change)
+        onDone()
     }
 
     private fun launchRequest(block: suspend () -> Unit) {

@@ -6,6 +6,7 @@
 use crate::client_state::{ClientState, ClientStateHandle};
 use crate::config::cached::{ConfigCached, Version};
 use crate::exit_selection::ExitSelector;
+use crate::hosting::HostingRules;
 use crate::manager::{TunnelArgs, TunnelMode};
 use crate::quicwg::{DEFAULT_UDP_PAYLOAD_SIZE, QUIC_IDLE_TIMEOUT, recv_message, send_message};
 use crate::relay_selection::RelaySelector;
@@ -15,10 +16,12 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use bytes::Bytes;
 use etherparse::{IcmpEchoHeader, Icmpv4Type, PacketBuilder, SlicedPacket, TransportSlice};
+use ipnetwork::IpNetwork;
 use obscuravpn_api::cmd::ExitList;
 use obscuravpn_api::relay_protocol::{MessageCode, MessageContext, MessageHeader, RelayOpCode, RelayResponseCode};
 use obscuravpn_api::types::{
-    AccountId, AuthToken, CityCode, CountryCode, OneExit, OneRelay, OneTunnel, TunnelConfig, TunnelStatus, WgClientConfig, WgPubkey, WgServerConfig,
+    AccountId, AuthToken, CityCode, CountryCode, ObfuscatedTunnelConfig, OneExit, OneRelay, OneTunnel, TunnelConfig, TunnelStatus, WgClientConfig,
+    WgPubkey, WgServerConfig,
 };
 use obscuravpn_api::wg_fragment::merge::{ReassembleResult, WgFragmentBuffer};
 use obscuravpn_api::wg_fragment::split::WgMessageFragmenter;
@@ -33,7 +36,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::select;
@@ -544,7 +547,8 @@ impl LossyPath {
 }
 
 /// The API over plain HTTP on the loopback interface, with only the tunnel commands. `POST tunnel` answers with
-/// `tunnel`, with the requested id, and `DELETE tunnel` with OK. `on_request` sees each request before the answer.
+/// `tunnel`, with the requested id and tunnel kind, and `DELETE tunnel` with OK. `on_request` sees each request before
+/// the answer. The lists are there after `serve_lists`.
 pub struct TestApi {
     pub url: String,
     state: Arc<TestApiState>,
@@ -552,7 +556,8 @@ pub struct TestApi {
 }
 
 struct TestApiState {
-    tunnel: Option<OneTunnel>,
+    tunnel: Mutex<Option<OneTunnel>>,
+    lists: Mutex<Option<(Vec<OneRelay>, ExitList)>>,
     on_request: Box<dyn Fn(&ApiRequest) + Send + Sync>,
     requests: Mutex<Vec<ApiRequest>>,
     create_delay: Mutex<Duration>,
@@ -574,7 +579,8 @@ impl TestApi {
         let listener = TcpListener::from_std(listener).unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
         let state = Arc::new(TestApiState {
-            tunnel,
+            tunnel: Mutex::new(tunnel),
+            lists: Default::default(),
             on_request: Box::new(on_request),
             requests: Default::default(),
             create_delay: Default::default(),
@@ -595,6 +601,25 @@ impl TestApi {
     /// Answers each later `POST tunnel` only after `delay`.
     pub fn delay_creates(&self, delay: Duration) {
         *self.state.create_delay.lock().unwrap() = delay;
+    }
+
+    /// Answers each later `POST tunnel` with this exit, also when the client asked for another one.
+    pub fn answer_with_exit(&self, exit: OneExit) {
+        if let Some(tunnel) = self.state.tunnel.lock().unwrap().as_mut() {
+            tunnel.exit = exit;
+        }
+    }
+
+    /// Answers each later `POST tunnel` with this address of the relay.
+    pub fn answer_with_relay_ip(&self, ip_v4: Ipv4Addr) {
+        if let Some(tunnel) = self.state.tunnel.lock().unwrap().as_mut() {
+            tunnel.relay.ip_v4 = ip_v4;
+        }
+    }
+
+    /// Answers each later request for the relay list and the exit list with these. Before, they fail.
+    pub fn serve_lists(&self, relays: Vec<OneRelay>, exits: Vec<OneExit>) {
+        *self.state.lists.lock().unwrap() = Some((relays, ExitList { exits }));
     }
 
     /// Answers the next `count` `DELETE tunnel` with an internal error.
@@ -645,17 +670,25 @@ async fn serve_api_request(stream: TcpStream, state: &TestApiState) -> io::Resul
     (state.on_request)(&request);
     state.requests.lock().unwrap().push(request.clone());
 
-    let (status, answer) = match (request.method.as_str(), path.as_str(), &state.tunnel) {
-        ("POST", "/api/tunnel", Some(tunnel)) => {
+    let tunnel = state.tunnel.lock().unwrap().clone();
+    let lists = state.lists.lock().unwrap().clone();
+    let (status, answer) = match (request.method.as_str(), path.as_str(), tunnel, lists) {
+        ("POST", "/api/tunnel", Some(mut tunnel), _) => {
             let delay = *state.create_delay.lock().unwrap();
             sleep(delay).await;
-            let mut tunnel = tunnel.clone();
             tunnel.id = request.body["id"].as_str().unwrap_or_default().to_owned();
+            if request.body["type"] == "obfuscated"
+                && let TunnelConfig::UdpPort { client, server } = &tunnel.config
+            {
+                tunnel.config = TunnelConfig::Obfuscated(obfuscated_config(client, server));
+            }
             ("200 OK", serde_json::to_string(&tunnel).unwrap())
         }
+        ("GET", "/api/relays", _, Some((relays, _))) => ("200 OK", serde_json::to_string(&relays).unwrap()),
+        ("GET", "/api/exits2", _, Some((_, exits))) => ("200 OK", serde_json::to_string(&exits).unwrap()),
         // The registration before a connect with a new key (Ombra patch P14).
-        ("POST", "/api/cache_wg_key", _) => ("200 OK", String::new()),
-        ("DELETE", "/api/tunnel", _) => {
+        ("POST", "/api/cache_wg_key", ..) => ("200 OK", String::new()),
+        ("DELETE", "/api/tunnel", ..) => {
             let mut failing = state.failing_deletes.lock().unwrap();
             if *failing > 0 {
                 *failing -= 1;
@@ -691,6 +724,45 @@ pub fn udp_port_config(relay: &TestRelay, client_public_key: WgPubkey, endpoint:
     (client, server)
 }
 
+/// The same tunnel for the QUIC and TCP/TLS modes.
+fn obfuscated_config(client: &WgClientConfig, server: &WgServerConfig) -> ObfuscatedTunnelConfig {
+    let addresses = || client.addresses.iter();
+    ObfuscatedTunnelConfig {
+        client_pubkey: client.wg_pubkey,
+        client_ips_v4: addresses()
+            .filter_map(|address| match address {
+                IpNetwork::V4(address) => Some(*address),
+                IpNetwork::V6(_) => None,
+            })
+            .collect(),
+        client_ips_v6: addresses()
+            .filter_map(|address| match address {
+                IpNetwork::V4(_) => None,
+                IpNetwork::V6(address) => Some(*address),
+            })
+            .collect(),
+        dns: server.dnses.clone(),
+        gateway_ip_v4: EXIT_TUNNEL_IP,
+        exit_pubkey: server.wg_pubkey,
+    }
+}
+
+/// An exit in Frankfurt. `provider_id` gives its hosting company: `xa-tst-wg-001` is at `Test A`, the company of the
+/// loopback relay, and `xb-tst-wg-001` is at `Test B` (`hosting.rs`).
+pub fn exit_with_provider_id(id: &str, provider_id: &str) -> OneExit {
+    OneExit {
+        id: id.into(),
+        city_code: CityCode { country_code: CountryCode("DE".into()), city_code: "fra".into() },
+        city_name: "Frankfurt".into(),
+        datacenter_id: 1,
+        provider_id: provider_id.into(),
+        provider_url: format!("https://servers.example/{provider_id}"),
+        provider_name: "Mullvad VPN".into(),
+        provider_homepage_url: "https://mullvad.net".into(),
+        tier: 0,
+    }
+}
+
 /// A logged-in client state with a `TestApi` and a `TestRelay` (Ombra patch P5). Its relay and exit lists hold only
 /// these, and the API makes Speed mode tunnels through `endpoint(&relay)`. Nothing leaves the loopback interface.
 pub struct SpeedSetup {
@@ -707,6 +779,11 @@ pub struct SpeedSetup {
 
 impl SpeedSetup {
     pub fn new(endpoint: impl FnOnce(&TestRelay) -> SocketAddr) -> Self {
+        Self::with_exit(endpoint, "de-fra-wg-001")
+    }
+
+    /// See `exit_with_provider_id`.
+    pub fn with_exit(endpoint: impl FnOnce(&TestRelay) -> SocketAddr, provider_id: &str) -> Self {
         // As the apps do at start. A second install fails, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
@@ -720,17 +797,7 @@ impl SpeedSetup {
         let (client_secret_key, client_public_key) = client_state.use_wg_key_pair();
         let relay = TestRelay::spawn_for_client(client_secret_key.to_bytes());
         let listing = relay.listing(relay.addr);
-        let exit = OneExit {
-            id: "FRA-EXIT-1".into(),
-            city_code: CityCode { country_code: CountryCode("DE".into()), city_code: "fra".into() },
-            city_name: "Frankfurt".into(),
-            datacenter_id: 1,
-            provider_id: "de-fra-wg-001".into(),
-            provider_url: "https://servers.example/de-fra-wg-001".into(),
-            provider_name: "Mullvad VPN".into(),
-            provider_homepage_url: "https://mullvad.net".into(),
-            tier: 0,
-        };
+        let exit = exit_with_provider_id("FRA-EXIT-1", provider_id);
         let (client, server) = udp_port_config(&relay, client_public_key, endpoint(&relay));
         let tunnel = OneTunnel {
             id: String::new(),
@@ -757,6 +824,7 @@ impl SpeedSetup {
             relay: RelaySelector::Relay { id: listing.id.clone() },
             mode: TunnelMode::WireguardUdp,
             udp_mtu: Some(1400),
+            hosting: HostingRules::default(),
         };
         client_state.change_config(|config| {
             // Not `set_api_url`: it would rotate the WireGuard key that the relay knows.
@@ -766,6 +834,18 @@ impl SpeedSetup {
             config.cached_exits = Some(ConfigCached::new(Arc::new(ExitList { exits: vec![exit] }), Version::artificial()));
         });
         Self { client_state, api, client_public_key, args, id_in_config_at_create, _relay: relay, _dir: dir }
+    }
+
+    pub fn set_cached_relays(&self, relays: Vec<OneRelay>, last_updated: SystemTime) {
+        let mut list = ConfigCached::new(Arc::new(relays), Version::artificial());
+        list.last_updated = last_updated;
+        self.client_state.change_config(|config| config.cached_relays = Some(list));
+    }
+
+    pub fn set_cached_exits(&self, exits: Vec<OneExit>, last_updated: SystemTime) {
+        let mut list = ConfigCached::new(Arc::new(ExitList { exits }), Version::artificial());
+        list.last_updated = last_updated;
+        self.client_state.change_config(|config| config.cached_exits = Some(list));
     }
 }
 

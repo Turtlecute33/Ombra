@@ -1,5 +1,6 @@
 package app.ombra.core.model
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -17,6 +18,9 @@ data class OneExit(
     @SerialName("datacenter_id") val datacenterId: Long = 0,
     /** Higher is preferred; serde's default is 255. */
     val tier: Int = 255,
+    /** The hosting company, from the table in the core; null when not known. The JSON then has no key, as in Rust. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hosting: String? = null,
 )
 
 @Serializable
@@ -34,6 +38,9 @@ data class OneRelay(
     val ports: List<Int> = emptyList(),
     /** Base64 DER certificate that the client pins. */
     @SerialName("tls_cert") val tlsCert: String = "",
+    /** The hosting company, from the table in the core; null when not known. The JSON then has no key, as in Rust. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hosting: String? = null,
 )
 
 @Serializable

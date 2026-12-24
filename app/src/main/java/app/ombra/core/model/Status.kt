@@ -109,6 +109,9 @@ enum class ConnectErrorCode(override val wire: String) : WireEnum {
     ApiRateLimitExceeded("apiRateLimitExceeded"),
     ApiUnreachable("apiUnreachable"),
     InvalidAccountId("invalidAccountId"),
+
+    /** Ombra P53: the hosting rules leave no entry relay and exit, or the API gave a server that breaks them. */
+    NoAllowedServer("noAllowedServer"),
     NoInternet("noInternet"),
     NoLongerSupported("noLongerSupported"),
     NoRelay("noRelay"),

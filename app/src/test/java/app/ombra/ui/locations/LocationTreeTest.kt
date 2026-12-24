@@ -1,5 +1,7 @@
 package app.ombra.ui.locations
 
+import app.ombra.core.model.OneExit
+import app.ombra.core.model.OneRelay
 import app.ombra.ui.components.GroupPosition
 import java.text.Collator
 import java.util.Locale
@@ -114,6 +116,42 @@ class LocationTreeTest {
         val rows = locationRows(countries, Picker(inUseId = "de-fra-001", toggled = setOf(countryKey("de"))))
         assertEquals(listOf("de"), rows.filterIsInstance<CountryRow>().filter { it.inUse }.map { it.code })
         assertEquals(listOf("fra"), rows.filterIsInstance<CityRow>().filter { it.inUse }.map { it.code })
+    }
+
+    @Test
+    fun aPlaceIsBlockedWhenNoneOfItsServersIsUsable() {
+        val picker = Picker(
+            choice = Choice.Server("se-sto-001"),
+            pins = listOf(Choice.City("se", "got"), Choice.City("se", "sto")),
+            inUseId = "se-got-001",
+            toggled = setOf(cityKey("se", "got")),
+        )
+        val free = locationRows(countries, picker)
+        assertTrue(free.none { it.isBlocked() }, "no rule")
+
+        // Usable: one of the two servers in Stockholm, and Vienna.
+        val rows = locationRows(countries, picker.copy(usable = { it.id == "se-sto-002" || it.countryCode == "at" }))
+        assertEquals(listOf("de", "ch"), rows.filterIsInstance<CountryRow>().filter { it.blocked }.map { it.code })
+        assertEquals(listOf("got" to true, "sto" to false, "got" to true, "sto" to false), rows.filterIsInstance<CityRow>().map { it.code to it.blocked })
+        assertEquals(listOf("se-got-001", "se-sto-001"), rows.filterIsInstance<ServerRow>().filter { it.blocked }.map { it.server.id })
+        assertEquals(free, rows.map { it.unblocked() }, "only the mark changes: same rows, counts, choice, use and pins")
+    }
+
+    @Test
+    fun serversKeepTheirHostingCompany() {
+        assertEquals("M247", OneExit("e1", "se", "sto", "Stockholm", hosting = "M247").toServer().hosting)
+        assertEquals("M247", OneRelay("r1", "se", "sto", "Stockholm", hosting = "M247").toServer().hosting)
+        assertEquals(null, OneExit("e1", "se", "sto", "Stockholm", hosting = " ").toServer().hosting)
+        assertEquals(null, OneRelay("r1", "se", "sto", "Stockholm").toServer().hosting)
+    }
+
+    private fun LocationRow.isBlocked(): Boolean = this != unblocked()
+
+    private fun LocationRow.unblocked(): LocationRow = when (this) {
+        is CountryRow -> copy(blocked = false)
+        is CityRow -> copy(blocked = false)
+        is ServerRow -> copy(blocked = false)
+        is FastestRow, is HeaderRow -> this
     }
 
     @Test

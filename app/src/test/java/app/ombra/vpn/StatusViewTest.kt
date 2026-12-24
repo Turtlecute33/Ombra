@@ -72,6 +72,7 @@ class StatusViewTest {
             ConnectErrorCode.InvalidAccountId to R.string.notification_problem_login,
             ConnectErrorCode.NotLoggedIn to R.string.notification_problem_login,
             ConnectErrorCode.NoLongerSupported to R.string.notification_problem_update,
+            ConnectErrorCode.NoAllowedServer to R.string.notification_problem_hosting,
         )
         texts.forEach { (error, text) ->
             val view = view(connecting(error, reconnecting = true))

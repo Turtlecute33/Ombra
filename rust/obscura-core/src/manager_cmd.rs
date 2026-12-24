@@ -24,6 +24,7 @@ use crate::{
         service::{ServiceDebugBundleHandle, ServiceDebugBundleToken},
     },
     errors::{ApiError, ConfigDirty, ConfigDirtyOrApiError},
+    hosting,
     manager::{Manager, ManagerTrafficStats, Status, TunnelArgs},
     network_config::DnsContentBlock,
 };
@@ -258,8 +259,9 @@ pub enum ManagerCmdOk {
     CreateServiceDebugBundle(ServiceDebugBundleHandle),
     Empty,
     GetDebugInfo(DebugInfo),
-    GetExitList(CachedValue<Arc<ExitList>>),
-    GetRelayList(CachedValue<Arc<Vec<OneRelay>>>),
+    /// Ombra patch P53: the JSON of each exit and each relay has its hosting company, when it is known.
+    GetExitList(#[serde(serialize_with = "hosting::serialize_exit_list")] CachedValue<Arc<ExitList>>),
+    GetRelayList(#[serde(serialize_with = "hosting::serialize_relay_list")] CachedValue<Arc<Vec<OneRelay>>>),
     GetStatus(Status),
     GetTrafficStats(ManagerTrafficStats),
 }

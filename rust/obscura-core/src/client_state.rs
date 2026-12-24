@@ -7,6 +7,7 @@ use crate::debug_bundle::service::NetworkInfo;
 use crate::debug_bundle::{debug_info::DebugInfo, dns::DebugTaskDns, http::DebugTaskHttp, task::debug_panic_error, task::run_debug_task};
 use crate::dns::DnsResolver;
 use crate::errors::ConfigDirty;
+use crate::hosting::{self, HostingRules};
 use crate::manager::TunnelArgs;
 use crate::network_config::DnsContentBlock;
 use crate::tunnel_state::TargetState;
@@ -23,7 +24,7 @@ use crate::{
 use crate::{
     quic_tuning::{MtuChoices, MtuPolicy, QuicTuning, ack_frequency_enabled},
     quicwg::TUNNEL_MTU,
-    relay_selection::{RelaySelector, RelayTransport, race_relay_handshakes},
+    relay_selection::{RelayTransport, race_relay_handshakes},
 };
 use boringtun::x25519::{PublicKey, StaticSecret};
 use obscuravpn_api::cmd::{CacheWgKey, ETagCmd, ExitList, ListExits2};
@@ -34,7 +35,7 @@ use obscuravpn_api::{
     types::{ObfuscatedTunnelConfig, OneRelay, TunnelConfig},
 };
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -491,10 +492,8 @@ impl ClientStateHandle {
         if *relay_transport == RelayTransport::WireguardUdp {
             return self.connect_wireguard_udp(args, network_interface, selection_state).await;
         }
-        let exit_selector = &args.exit;
-        let (tunnel_id, tunnel_config, wg_sk, exit, relay, handshaking) = self
-            .new_tunnel(exit_selector, &args.relay, relay_transport, network_interface, selection_state)
-            .await?;
+        let (tunnel_id, tunnel_config, wg_sk, exit, relay, handshaking) =
+            self.new_tunnel(args, relay_transport, network_interface, selection_state).await?;
         let network_config = TunnelNetworkConfig::new(&tunnel_config, TUNNEL_MTU)?;
         let client_ip_v4 = network_config.ipv4;
         tracing::info!(
@@ -506,7 +505,7 @@ impl ClientStateHandle {
         let ping_keepalive_ip = tunnel_config.gateway_ip_v4;
         let conn = QuicWgConn::connect(handshaking, wg_sk.clone(), remote_pk, client_ip_v4, ping_keepalive_ip, tunnel_id).await?;
         tracing::info!(message_id = "A2FDGY4A", tunnel.id =% tunnel_id, "tunnel connected");
-        self.remember_exit(exit_selector, &exit);
+        self.remember_exit(&args.exit, &exit);
         self.mark_wg_key_used();
         Ok(TunnelConnection { conn, exit, network_config, relay, tunnel_id })
     }
@@ -520,8 +519,8 @@ impl ClientStateHandle {
         network_interface: Option<&NetworkInterface>,
         selection_state: &mut ExitSelectionState,
     ) -> Result<TunnelConnection, TunnelConnectError> {
-        let select_relay = self.select_speed_relay(&args.relay, network_interface);
-        let (closest_relay, handshaking, exit) = self.select_relay_and_exit(&args.exit, selection_state, select_relay).await?;
+        let select_relay = self.select_speed_relay(args, network_interface);
+        let (closest_relay, handshaking, exit) = self.select_relay_and_exit(args, selection_state, select_relay).await?;
         if let Some(handshaking) = handshaking {
             tokio::spawn(handshaking.abandon());
         }
@@ -587,6 +586,9 @@ impl ClientStateHandle {
             server.endpoints =? server.endpoints,
             "finishing WireGuard UDP tunnel connection",
         );
+        // The packets go to this address, which can differ from the address in the relay list (Ombra patch P53).
+        let relay_ip = *udp_tunnel::endpoint(&server)?.ip();
+        check_hosting(&args.hosting, relay_ip, &tunnel.exit)?;
         let (conn, network_config) = udp_tunnel::connect(&client, &server, args.udp_mtu, wg_private_key, network_interface).await?;
         tracing::info!(message_id = "Yc3gFp6R", tunnel.id =% tunnel_id, "tunnel connected");
         self.remember_exit(&args.exit, &tunnel.exit);
@@ -595,7 +597,7 @@ impl ClientStateHandle {
             conn: conn.with_close_guard(lease),
             exit: tunnel.exit,
             network_config,
-            relay: tunnel.relay,
+            relay: OneRelay { ip_v4: relay_ip, ..closest_relay },
             tunnel_id,
         })
     }
@@ -642,14 +644,13 @@ impl ClientStateHandle {
 
     async fn new_tunnel(
         &self,
-        exit_selector: &ExitSelector,
-        relay_selector: &RelaySelector,
+        args: &TunnelArgs,
         relay_transport: &RelayTransport,
         network_interface: Option<&NetworkInterface>,
         selection_state: &mut ExitSelectionState,
     ) -> anyhow::Result<(Uuid, ObfuscatedTunnelConfig, StaticSecret, OneExit, OneRelay, QuicWgConnHandshaking), TunnelConnectError> {
-        let select_relay = self.select_relay(relay_selector, relay_transport, network_interface);
-        let (closest_relay, handshaking, exit) = self.select_relay_and_exit(exit_selector, selection_state, select_relay).await?;
+        let select_relay = self.select_relay(args, relay_transport, network_interface);
+        let (closest_relay, handshaking, exit) = self.select_relay_and_exit(args, selection_state, select_relay).await?;
         // Deleted Speed mode tunnels free their slots first (Ombra patch P5).
         self.wait_for_udp_tunnel_deletes().await;
 
@@ -686,14 +687,16 @@ impl ClientStateHandle {
         let TunnelConfig::Obfuscated(config) = tunnel.config else {
             return Err(TunnelConnectError::UnexpectedTunnelKind);
         };
-        Ok((tunnel_id, config, wg_private_key, tunnel.exit, tunnel.relay, handshaking))
+        // The relay of the handshake, not its copy in the answer of the API (Ombra patch P53).
+        check_hosting(&args.hosting, closest_relay.ip_v4, &tunnel.exit)?;
+        Ok((tunnel_id, config, wg_private_key, tunnel.exit, closest_relay, handshaking))
     }
 
     /// The relay of `select_relay`, its handshake, and the id of the exit for it. The exit list updates while
     /// `select_relay` runs.
     async fn select_relay_and_exit<H>(
         &self,
-        exit_selector: &ExitSelector,
+        args: &TunnelArgs,
         selection_state: &mut ExitSelectionState,
         select_relay: impl Future<Output = Result<(OneRelay, H), TunnelConnectError>>,
     ) -> Result<(OneRelay, H, String), TunnelConnectError> {
@@ -714,10 +717,23 @@ impl ClientStateHandle {
             exit_update.await.unwrap().map_err(TunnelConnectError::ApiError)?
         };
 
+        let exit_selector = &args.exit;
+        // The other exits do not reach `select_next_exit`, so that it cannot bring one back when it clears its filters
+        // (Ombra patches P29 and P53).
+        let exits = hosting::allowed_exits(&args.hosting, &closest_relay, &exit_list.value.exits);
         let exit = selection_state
-            .select_next_exit(exit_selector, &exit_list.value.exits, &closest_relay)
+            .select_next_exit(exit_selector, &exits, &closest_relay)
             .map(|e| e.id.clone());
         let Some(exit) = exit else {
+            if exit_list.value.exits.iter().any(|exit| exit_selector.matches(exit)) {
+                // The exit list changed during the race.
+                tracing::error!(
+                    message_id = "Nx2wESs6",
+                    relay.id = closest_relay.id,
+                    "the hosting rules allow no exit for the relay"
+                );
+                return Err(TunnelConnectError::NoAllowedServer);
+            }
             tracing::error!(
                 message_id = "naiThei6",
                 exit_selector =? exit_selector,
@@ -738,11 +754,11 @@ impl ClientStateHandle {
     /// The relay with the lowest RTT, and its handshake.
     pub async fn select_relay(
         &self,
-        relay_selector: &RelaySelector,
+        args: &TunnelArgs,
         relay_transport: &RelayTransport,
         network_interface: Option<&NetworkInterface>,
     ) -> Result<(OneRelay, QuicWgConnHandshaking), TunnelConnectError> {
-        let candidates = self.matching_relays(relay_selector, relay_transport).await?;
+        let candidates = self.matching_relays(args, relay_transport).await?;
         self.race_relays(&candidates, relay_transport, network_interface).await
     }
 
@@ -750,10 +766,10 @@ impl ClientStateHandle {
     /// compare, so there is no race and no QUIC handshake.
     async fn select_speed_relay(
         &self,
-        relay_selector: &RelaySelector,
+        args: &TunnelArgs,
         network_interface: Option<&NetworkInterface>,
     ) -> Result<(OneRelay, Option<QuicWgConnHandshaking>), TunnelConnectError> {
-        let mut candidates = self.matching_relays(relay_selector, &RelayTransport::WireguardUdp).await?;
+        let mut candidates = self.matching_relays(args, &RelayTransport::WireguardUdp).await?;
         if candidates.len() == 1 {
             let relay = candidates.swap_remove(0);
             tracing::info!(message_id = "Rk4fZp9U", relay.id = relay.id, "one matching relay, no race in Speed mode");
@@ -763,8 +779,9 @@ impl ClientStateHandle {
         Ok((relay, Some(handshaking)))
     }
 
-    /// The relays of the relay list that match `relay_selector`. Never empty.
-    async fn matching_relays(&self, relay_selector: &RelaySelector, relay_transport: &RelayTransport) -> Result<Vec<OneRelay>, TunnelConnectError> {
+    /// The relays of the relay list that match the relay selector and, with hosting rules (Ombra patch P53), have an exit
+    /// that the rules allow, so that no other relay gets a handshake. Never empty.
+    async fn matching_relays(&self, args: &TunnelArgs, relay_transport: &RelayTransport) -> Result<Vec<OneRelay>, TunnelConnectError> {
         let this = self.clone();
         let relay_update = tokio::spawn(async move {
             let r = this.maybe_update_relays(Duration::from_secs(60)).await;
@@ -773,20 +790,37 @@ impl ClientStateHandle {
             }
             r
         });
-        let relays = if let Some(l) = self.get_cached_relay_list() {
-            l
-        } else {
-            relay_update.await.unwrap()?
+        let (mut relays, relay_update) = match self.get_cached_relay_list() {
+            Some(relays) => (relays, Some(relay_update)),
+            None => (relay_update.await.unwrap()?, None),
         };
-        let candidates: Vec<OneRelay> = relays.value.iter().filter(|relay| relay_selector.matches(relay)).cloned().collect();
-        if candidates.is_empty() {
-            tracing::error!(
-                message_id = "Rk4fZp8T",
-                ?relay_selector,
-                relays.count = relays.value.len(),
-                "no relay matches the relay selector"
-            );
-            return Err(RelaySelectionError::NoMatchingRelay.into());
+        let mut candidates = relays_matching(args, &relays.value)?;
+        if args.hosting.is_active() {
+            let exits = match self.get_cached_exit_list() {
+                Some(exits) => exits,
+                None => self.maybe_update_exits(Duration::from_secs(60)).await?,
+            };
+            candidates = relays_with_allowed_exit(args, candidates, &exits.value.exits)?;
+            if candidates.is_empty() {
+                tracing::warn!(
+                    message_id = "k7rvcGHQ",
+                    "the hosting rules allow no pair of the cached lists, waiting for fresh lists"
+                );
+                let fresh_relays = match relay_update {
+                    Some(relay_update) => relay_update.await.unwrap(),
+                    None => Ok(relays.clone()),
+                };
+                if let Ok(fresh_relays) = fresh_relays
+                    && let Ok(fresh_exits) = self.maybe_update_exits(Duration::from_secs(60)).await
+                {
+                    relays = fresh_relays;
+                    candidates = relays_with_allowed_exit(args, relays_matching(args, &relays.value)?, &fresh_exits.value.exits)?;
+                }
+            }
+            if candidates.is_empty() {
+                tracing::error!(message_id = "FLFCOgYW", hosting =? args.hosting, "the hosting rules allow no relay and exit pair");
+                return Err(TunnelConnectError::NoAllowedServer);
+            }
         }
         tracing::info!(
             message_id = "eech6Ier",
@@ -1243,6 +1277,49 @@ impl ClientStateHandle {
     }
 }
 
+/// The relays that match the relay selector. Never empty.
+fn relays_matching(args: &TunnelArgs, relays: &[OneRelay]) -> Result<Vec<OneRelay>, TunnelConnectError> {
+    let candidates: Vec<OneRelay> = relays.iter().filter(|relay| args.relay.matches(relay)).cloned().collect();
+    if candidates.is_empty() {
+        tracing::error!(
+            message_id = "Rk4fZp8T",
+            relay_selector =? args.relay,
+            relays.count = relays.len(),
+            "no relay matches the relay selector"
+        );
+        return Err(RelaySelectionError::NoMatchingRelay.into());
+    }
+    Ok(candidates)
+}
+
+/// The relays of `candidates` that the hosting rules allow with an exit that matches the exit selector (Ombra patch P53).
+fn relays_with_allowed_exit(args: &TunnelArgs, candidates: Vec<OneRelay>, exits: &[OneExit]) -> Result<Vec<OneRelay>, TunnelConnectError> {
+    let matching: Vec<&OneExit> = exits.iter().filter(|exit| args.exit.matches(exit)).collect();
+    if matching.is_empty() {
+        tracing::error!(message_id = "qxK06X53", exit_selector =? args.exit, "No exits matching selector.");
+        return Err(TunnelConnectError::NoExit);
+    }
+    Ok(hosting::relays_with_exit(&args.hosting, candidates, &matching))
+}
+
+/// The last check of the hosting rules, before the first packet to the exit (Ombra patch P53): `relay_ip` is the address
+/// that carries the tunnel, and `exit` is the exit that the API gave.
+fn check_hosting(rules: &HostingRules, relay_ip: Ipv4Addr, exit: &OneExit) -> Result<(), TunnelConnectError> {
+    let (entry_company, exit_company) = (hosting::of_ip(relay_ip), hosting::of_exit(exit));
+    if rules.allows(entry_company, exit_company) {
+        return Ok(());
+    }
+    tracing::error!(
+        message_id = "rW4Z6yjv",
+        relay.ip_v4 =% relay_ip,
+        exit.id = exit.id,
+        ?entry_company,
+        ?exit_company,
+        "the tunnel of the API breaks the hosting rules"
+    );
+    Err(TunnelConnectError::NoAllowedServer)
+}
+
 #[derive(Clone)]
 pub struct WeakClientStateHandle(Weak<Sender<ClientState>>);
 
@@ -1257,7 +1334,8 @@ mod tests {
     use super::*;
     use crate::manager::TunnelMode;
     use crate::quicwg::{QuicWgConnPacketSender, TransportKind};
-    use crate::test_relay::{ApiRequest, SpeedSetup, echo_reply, echo_request, wait_until};
+    use crate::relay_selection::RelaySelector;
+    use crate::test_relay::{ApiRequest, SpeedSetup, echo_reply, echo_request, exit_with_provider_id, wait_until};
     use obscuravpn_api::types::CountryCode;
     use tempfile::tempdir;
     use tokio::time::{sleep, timeout};
@@ -1632,6 +1710,249 @@ mod tests {
         assert_eq!(api.deleted_tunnel_ids(), vec![at_logout.to_string(); 3]);
         sleep(Duration::from_millis(500)).await;
         assert_eq!(api.deleted_tunnel_ids().len(), 3, "no delete after it worked");
+    }
+
+    fn quic() -> RelayTransport {
+        RelayTransport::Quic { sni: DEFAULT_RELAY_SNI.into(), frame_padding: false, force_small_mtu: false }
+    }
+
+    /// Ombra patch P53: connects with these hosting rules. The relay of a `SpeedSetup` is at `Test A` (`hosting.rs`).
+    async fn connect_with_rules(
+        setup: &SpeedSetup,
+        transport: &RelayTransport,
+        hosting: HostingRules,
+    ) -> Result<TunnelConnection, TunnelConnectError> {
+        let args = TunnelArgs { hosting, ..setup.args.clone() };
+        setup
+            .client_state
+            .connect(&args, transport, None, &mut ExitSelectionState::default())
+            .await
+    }
+
+    fn is_refused(result: Result<TunnelConnection, TunnelConnectError>) -> bool {
+        matches!(result, Err(TunnelConnectError::NoAllowedServer))
+    }
+
+    /// Ombra patch P53: also after the adaptive filters cleared (P29).
+    #[tokio::test]
+    async fn an_excluded_exit_company_is_never_selected() {
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let relay = setup.client_state.get_cached_relay_list().unwrap().value[0].clone();
+        let exits = [
+            ("a-1", "xa-tst-wg-001"),
+            ("a-2", "xa-tst-wg-002"),
+            ("b-1", "xb-tst-wg-001"),
+            ("b-2", "xb-tst-wg-002"),
+            ("unknown", "unknown"),
+        ]
+        .map(|(id, provider_id)| exit_with_provider_id(id, provider_id))
+        .to_vec();
+        setup.set_cached_exits(exits, SystemTime::now());
+
+        let mut args = TunnelArgs { exit: ExitSelector::Any {}, ..setup.args.clone() };
+        let selected = async |args: &TunnelArgs| {
+            let mut selection_state = ExitSelectionState::default();
+            let mut ids = Vec::new();
+            for _ in 0..10 {
+                let select_relay = std::future::ready(Ok((relay.clone(), ())));
+                let result = setup.client_state.select_relay_and_exit(args, &mut selection_state, select_relay).await;
+                ids.push(result.unwrap().2);
+            }
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        for hosting in [HostingRules::for_test(false, &[], &["Test A"]), HostingRules::for_test(true, &[], &[])] {
+            args.hosting = hosting;
+            assert_eq!(selected(&args).await, ["b-1", "b-2"]);
+        }
+
+        // The list changed during the race, and no exit is left for the relay that won.
+        args.hosting = HostingRules::for_test(false, &[], &["Test A", "Test B"]);
+        let select_relay = std::future::ready(Ok((relay.clone(), ())));
+        let result = setup
+            .client_state
+            .select_relay_and_exit(&args, &mut ExitSelectionState::default(), select_relay)
+            .await;
+        assert!(matches!(result, Err(TunnelConnectError::NoAllowedServer)));
+    }
+
+    /// Ombra patch P53: an excluded entry company gets no packet.
+    #[tokio::test]
+    async fn an_excluded_entry_company_gets_no_packet() {
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let relay_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut relay = setup.client_state.get_cached_relay_list().unwrap().value[0].clone();
+        relay.ports = vec![relay_socket.local_addr().unwrap().port()];
+        setup.set_cached_relays(vec![relay], SystemTime::now());
+        let mut packet = [0u8; 2048];
+
+        for transport in [
+            quic(),
+            RelayTransport::TcpTls { sni: DEFAULT_RELAY_SNI.into() },
+            RelayTransport::WireguardUdp,
+        ] {
+            let excluded = HostingRules::for_test(false, &["Test A"], &[]);
+            assert!(is_refused(connect_with_rules(&setup, &transport, excluded).await), "{transport:?}");
+        }
+        assert!(setup.api.tunnel_ids("POST").is_empty());
+        let received = timeout(Duration::from_millis(200), relay_socket.recv_from(&mut packet)).await;
+        assert!(received.is_err(), "the excluded relay got a packet");
+
+        // The same relay gets one when the rules exclude another company.
+        let quic = quic();
+        tokio::select! {
+            _ = connect_with_rules(&setup, &quic, HostingRules::for_test(false, &["Test B"], &[])) => panic!("the relay does not answer"),
+            received = relay_socket.recv_from(&mut packet) => assert!(received.is_ok()),
+        }
+    }
+
+    /// Ombra patch P53, on the full connect path of the two kinds of tunnel.
+    #[tokio::test]
+    async fn the_rules_decide_which_pair_connects() {
+        for transport in [quic(), RelayTransport::WireguardUdp] {
+            let same = SpeedSetup::with_exit(|relay| relay.udp_addr, "xa-tst-wg-001");
+            let different = HostingRules::for_test(true, &[], &[]);
+            assert!(is_refused(connect_with_rules(&same, &transport, different.clone()).await));
+            assert!(same.api.tunnel_ids("POST").is_empty(), "no tunnel for a pair that the rules refuse");
+            assert!(connect_with_rules(&same, &transport, HostingRules::default()).await.is_ok());
+
+            let other = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+            let connection = connect_with_rules(&other, &transport, different).await.unwrap();
+            assert_eq!((connection.exit.id.as_str(), connection.relay.ip_v4), ("FRA-EXIT-1", Ipv4Addr::LOCALHOST));
+
+            // An unknown exit is refused only by a rule on the exit.
+            let unknown = SpeedSetup::with_exit(|relay| relay.udp_addr, "unknown");
+            for hosting in [HostingRules::for_test(false, &[], &["Test B"]), HostingRules::for_test(true, &[], &[])] {
+                assert!(is_refused(connect_with_rules(&unknown, &transport, hosting).await));
+            }
+            for hosting in [HostingRules::default(), HostingRules::for_test(false, &["Test B"], &[])] {
+                assert!(connect_with_rules(&unknown, &transport, hosting).await.is_ok());
+            }
+        }
+    }
+
+    /// Ombra patch P53: the API must not put another exit in place of the one that the rules allowed.
+    #[tokio::test]
+    async fn an_api_answer_that_breaks_the_rules_is_refused() {
+        for transport in [quic(), RelayTransport::WireguardUdp] {
+            let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+            setup.api.answer_with_exit(exit_with_provider_id("FRA-EXIT-2", "xa-tst-wg-001"));
+            for hosting in [HostingRules::for_test(true, &[], &[]), HostingRules::for_test(false, &[], &["Test A"])] {
+                assert!(is_refused(connect_with_rules(&setup, &transport, hosting).await));
+            }
+            let created = setup.api.tunnel_ids("POST");
+            assert_eq!(created.len(), 2, "the API made the tunnels");
+            if transport == RelayTransport::WireguardUdp {
+                wait_until("the refused tunnels are deleted", || setup.api.deleted_tunnel_ids().len() == 2).await;
+                assert_eq!(setup.api.deleted_tunnel_ids(), created);
+            }
+            // Without a rule the answer of the API counts, as before.
+            let connection = connect_with_rules(&setup, &transport, HostingRules::default()).await.unwrap();
+            assert_eq!(connection.exit.id, "FRA-EXIT-2");
+        }
+    }
+
+    /// Ombra patch P53: in Speed mode the packets go to the endpoint of the API answer, so the rules check that address.
+    #[tokio::test]
+    async fn the_rules_check_the_endpoint_of_a_speed_tunnel() {
+        // `Test B`. The relay list has the relay at `Test A`.
+        let setup = SpeedSetup::new(|_| "198.51.100.7:51820".parse().unwrap());
+        let excluded = HostingRules::for_test(false, &["Test B"], &[]);
+        assert!(is_refused(connect_with_rules(&setup, &RelayTransport::WireguardUdp, excluded).await));
+        let created = setup.api.tunnel_ids("POST");
+        assert_eq!(created.len(), 1);
+        wait_until("the refused tunnel is deleted", || setup.api.deleted_tunnel_ids() == created).await;
+
+        // The relay of the connection has the address that carries the tunnel, not the one of the list.
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let mut relay = setup.client_state.get_cached_relay_list().unwrap().value[0].clone();
+        relay.ip_v4 = "192.0.2.10".parse().unwrap();
+        setup.set_cached_relays(vec![relay.clone()], SystemTime::now());
+        let connection = connect_with_rules(&setup, &RelayTransport::WireguardUdp, HostingRules::default())
+            .await
+            .unwrap();
+        assert_eq!(connection.relay, OneRelay { ip_v4: Ipv4Addr::LOCALHOST, ..relay });
+    }
+
+    /// Ombra patch P53: only relays with an allowed exit are in the race. Without a rule all are, as before.
+    #[tokio::test]
+    async fn only_relays_that_the_rules_allow_are_in_the_race() {
+        let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+        let relay_a = setup.client_state.get_cached_relay_list().unwrap().value[0].clone();
+        let relay_b = OneRelay { id: "relay-b".into(), ip_v4: "198.51.100.7".parse().unwrap(), ..relay_a.clone() };
+        setup.set_cached_relays(vec![relay_a.clone(), relay_b.clone()], SystemTime::now());
+        for (hosting, relays) in [
+            (HostingRules::default(), vec![relay_a.clone(), relay_b.clone()]),
+            (HostingRules::for_test(false, &["Test A"], &[]), vec![relay_b]),
+            (HostingRules::for_test(true, &[], &[]), vec![relay_a]),
+        ] {
+            let args = TunnelArgs { relay: RelaySelector::Any {}, hosting, ..setup.args.clone() };
+            assert_eq!(setup.client_state.matching_relays(&args, &quic()).await.unwrap(), relays);
+        }
+    }
+
+    /// Ombra patch P53: only an active rule waits for a missing exit list before the relay race.
+    #[tokio::test]
+    async fn only_a_rule_waits_for_a_missing_exit_list() {
+        let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+        let relays = setup.client_state.get_cached_relay_list().unwrap().value.to_vec();
+        let exits = setup.client_state.get_cached_exit_list().unwrap().value.exits.clone();
+        setup.client_state.change_config(|config| config.cached_exits = None);
+        assert_eq!(setup.client_state.matching_relays(&setup.args, &quic()).await.unwrap(), relays);
+        assert!(setup.api.requests().iter().all(|request| request.method != "GET"));
+
+        setup.api.serve_lists(relays.clone(), exits);
+        let args = TunnelArgs { hosting: HostingRules::for_test(true, &[], &[]), ..setup.args.clone() };
+        assert_eq!(setup.client_state.matching_relays(&args, &quic()).await.unwrap(), relays);
+    }
+
+    /// Ombra patch P53: the relay of the handshake counts, not its copy in the answer of the API.
+    #[tokio::test]
+    async fn the_rules_check_the_relay_of_the_handshake() {
+        let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xb-tst-wg-001");
+        // `Test B`, the company of the exit. The handshake is with the relay at `Test A`.
+        setup.api.answer_with_relay_ip("198.51.100.7".parse().unwrap());
+        let connection = connect_with_rules(&setup, &quic(), HostingRules::for_test(true, &[], &[])).await.unwrap();
+        assert_eq!(connection.relay.ip_v4, Ipv4Addr::LOCALHOST);
+    }
+
+    /// Ombra patch P53: no pair in old lists asks the API once for new ones.
+    #[tokio::test]
+    async fn old_lists_without_an_allowed_pair_are_updated_first() {
+        let setup = SpeedSetup::with_exit(|relay| relay.udp_addr, "xa-tst-wg-001");
+        let args = TunnelArgs { hosting: HostingRules::for_test(true, &[], &[]), ..setup.args.clone() };
+        let matching_relays = || setup.client_state.matching_relays(&args, &RelayTransport::WireguardUdp);
+        let list_requests = || setup.api.requests().iter().filter(|request| request.method == "GET").count();
+        let relays = setup.client_state.get_cached_relay_list().unwrap().value.to_vec();
+        let old_exits = setup.client_state.get_cached_exit_list().unwrap().value.exits.clone();
+
+        // Fresh lists: no request.
+        assert!(matches!(matching_relays().await, Err(TunnelConnectError::NoAllowedServer)));
+        assert_eq!(list_requests(), 0);
+
+        // Old lists, and the API does not answer with new ones.
+        setup.set_cached_relays(relays.clone(), UNIX_EPOCH);
+        setup.set_cached_exits(old_exits, UNIX_EPOCH);
+        assert!(matches!(matching_relays().await, Err(TunnelConnectError::NoAllowedServer)));
+        assert_ne!(list_requests(), 0);
+
+        // The exit moved to another company.
+        setup
+            .api
+            .serve_lists(relays.clone(), vec![exit_with_provider_id("FRA-EXIT-1", "xb-tst-wg-001")]);
+        assert_eq!(matching_relays().await.unwrap(), relays);
+
+        // A selector without a match has the same errors as without rules.
+        let no_exit = TunnelArgs { exit: ExitSelector::Exit { id: "gone".into() }, ..args.clone() };
+        let result = setup.client_state.matching_relays(&no_exit, &RelayTransport::WireguardUdp).await;
+        assert!(matches!(result, Err(TunnelConnectError::NoExit)));
+        let no_relay = TunnelArgs { relay: RelaySelector::Relay { id: "gone".into() }, ..args.clone() };
+        let result = setup.client_state.matching_relays(&no_relay, &RelayTransport::WireguardUdp).await;
+        assert!(matches!(
+            result,
+            Err(TunnelConnectError::RelaySelection(RelaySelectionError::NoMatchingRelay))
+        ));
     }
 
     /// Ombra patch P14: before each new tunnel a key rotates once it is as old as the max age that Kotlin sets, also

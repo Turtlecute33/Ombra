@@ -16,6 +16,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -48,6 +50,7 @@ class CoreContractTest {
         relay = RelaySelector.City("DE", "fra"),
         mode = TunnelMode.WireguardUdp,
         udpMtu = 1400,
+        hosting = HostingRules(different = true, excludedExit = setOf("M247")),
     )
 
     /** Every command of the fixture, built as the app builds it. */
@@ -142,7 +145,7 @@ class CoreContractTest {
         assertEquals("NYC-001", connected.exit.id)
         assertEquals("Mullvad VPN", connected.exit.providerName)
         assertEquals("relay-1", connected.relay.id)
-        assertEquals("192.0.2.10", connected.relay.ipV4)
+        assertEquals("198.51.100.7", connected.relay.ipV4)
         assertEquals("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", connected.clientPublicKey)
         assertEquals(ACCOUNT_NUMBER, status.accountId)
         assertEquals(FeatureFlags(quicFramePadding = true, forceSmallMtu = true), status.featureFlags)
@@ -224,6 +227,19 @@ class CoreContractTest {
         )
         val flags = FeatureFlags.serializer().descriptor
         assertEquals(wireNames("featureFlag"), (0 until flags.elementsCount).map(flags::getElementName).toSet())
+    }
+
+    @Test
+    fun hostingRulesAllowTheSamePairsAsRust() {
+        val rows = fixture.getValue("hosting").jsonArray.map { it.jsonObject }
+        assertEquals(72, rows.size)
+        assertEquals(72, rows.map { it - "allowed" }.toSet().size, "each combination comes once")
+        rows.forEach { row ->
+            val rules = CoreJson.decodeFromJsonElement(HostingRules.serializer(), row.getValue("rules"))
+            assertEquals(row.getValue("rules"), CoreJson.encodeToJsonElement(HostingRules.serializer(), rules))
+            val allowed = rules.allows(row.getValue("entry").jsonPrimitive.contentOrNull, row.getValue("exit").jsonPrimitive.contentOrNull)
+            assertEquals(row.getValue("allowed").jsonPrimitive.boolean, allowed, "$row")
+        }
     }
 
     @Test

@@ -43,6 +43,7 @@ data class StatusView(
             ConnectErrorCode.NoSlotsLeft -> R.string.notification_problem_no_slots
             ConnectErrorCode.InvalidAccountId, ConnectErrorCode.NotLoggedIn -> R.string.notification_problem_login
             ConnectErrorCode.NoLongerSupported -> R.string.notification_problem_update
+            ConnectErrorCode.NoAllowedServer -> R.string.notification_problem_hosting
             else -> null
         }
 
@@ -55,6 +56,7 @@ data class StatusView(
             ConnectErrorCode.InvalidAccountId,
             ConnectErrorCode.NotLoggedIn,
             ConnectErrorCode.NoLongerSupported,
+            ConnectErrorCode.NoAllowedServer,
         )
 
         /** [wanted] shows a fresh connect as connecting before Rust reports it. */

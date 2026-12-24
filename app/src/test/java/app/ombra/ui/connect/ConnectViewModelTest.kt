@@ -4,6 +4,7 @@ import app.ombra.core.model.CachedValue
 import app.ombra.core.model.ConnectErrorCode
 import app.ombra.core.model.ExitList
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TrafficStats
 import app.ombra.core.model.TunnelMode
@@ -128,6 +129,26 @@ class ConnectViewModelTest {
         vm.apply(ErrorFix.UseFastestRelay)
         runCurrent()
         assertEquals(RelaySelector.Any, core.settings.value?.relay)
+    }
+
+    @Test
+    fun theHostingFixMovesTheLocationWithTheListsOfThatMoment() = runTest(dispatcher) {
+        val clash = Settings(exit = ExitSelector.Exit("se-sto-001"), hosting = HostingRules(excludedExit = setOf("A")))
+        core.settings.value = clash
+        core.relays.value = CachedValue("v", 0, listOf(amsterdam.copy(hosting = "A")))
+        val vm = viewModel()
+        vm.apply(ErrorFix.UseAllowedLocation)
+        runCurrent()
+        assertEquals(clash, core.settings.value, "without the exit list nothing is known")
+
+        core.exits.value = CachedValue("v", 0, ExitList(listOf(stockholm.copy(hosting = "A"), stockholm.copy(id = "se-sto-002", hosting = "B"))))
+        vm.apply(ErrorFix.UseAllowedLocation)
+        runCurrent()
+        assertEquals(clash.copy(exit = ExitSelector.City("se", "sto")), core.settings.value)
+        // The screen opens a page for this one.
+        vm.apply(ErrorFix.OpenHosting)
+        runCurrent()
+        assertEquals(clash.copy(exit = ExitSelector.City("se", "sto")), core.settings.value)
     }
 
     @Test

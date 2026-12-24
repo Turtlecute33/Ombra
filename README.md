@@ -31,6 +31,11 @@ Android 16 or newer (API 36), arm64.
 - Choose the entry relay and the exit: country, city, server or "Fastest". Pin favourites.
 - One tap changes the exit to another server in the same city, for example when a service blocks
   the address of the exit.
+- Hosting providers: ask for different hosting providers for the entry relay and the exit, and
+  exclude providers from each of the two. One provider that hosts the two servers can see the two
+  ends of your connection. The provider names come with the app (public data, made for each
+  release); Ombra does not use a server with no known provider where a rule applies, and it does
+  not let a rule take your last possible route away.
 - Three protocols: Stealth (WireGuard in QUIC, with packet padding by default), Speed (WireGuard over
   UDP), TCP/TLS.
 - DNS content blocking, custom DNS servers, split tunnelling, local network access, MTU options.
@@ -117,8 +122,13 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 ./gradlew :app:assembleDebug :app:testDeb
 
 Gradle builds the Rust core with `scripts/build-rust.zsh` (offline, 16 KB pages, stripped). Release
 builds are signed with the key that `scripts/make-release-key.sh` makes; without it,
-`assembleRelease` makes an unsigned APK. The release APK is about 12.5 MB (estimate); the Rust core is
-about 9.1 MB of it (with LTO).
+`assembleRelease` makes an unsigned APK. The release APK is about 12.6 MB (estimate); the Rust core is
+about 9.2 MB of it (with LTO).
+
+Before each release, run `scripts/update-hosting.zsh`. It writes the table of hosting providers in the
+Rust core again, from the public Mullvad server list (`api.mullvad.net`) and the address ranges of the
+relay networks (`stat.ripe.net`). It stops when a provider name changes; read the changes, then run
+it with `--accept`. The app itself never contacts these hosts.
 
 Before each release tag, run `scripts/audit-rust.zsh`. It checks the Rust crates of the Android build
 against the RustSec advisory database (needs `cargo-deny`). `rust/quinn-proto` is a copy of quinn-proto

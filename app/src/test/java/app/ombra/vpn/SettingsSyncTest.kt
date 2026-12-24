@@ -3,6 +3,7 @@ package app.ombra.vpn
 import app.ombra.core.model.DnsContentBlock
 import app.ombra.core.model.ExitSelector
 import app.ombra.core.model.FeatureFlag
+import app.ombra.core.model.HostingRules
 import app.ombra.core.model.ManagerCmd
 import app.ombra.core.model.PinnedLocation
 import app.ombra.core.model.RelaySelector
@@ -91,6 +92,14 @@ class SettingsSyncTest {
         assertEquals(listOf(ManagerCmd.SetTunnelArgs(TunnelArgs(exit = ExitSelector.City("US", "nyc")), null)), commands(city))
         val relay = base.copy(relay = RelaySelector.Relay("r1"))
         assertEquals(listOf(ManagerCmd.SetTunnelArgs(TunnelArgs(relay = RelaySelector.Relay("r1")), null)), commands(relay))
+    }
+
+    @Test
+    fun hostingRulesSendTunnelArgsWithoutTouchingTheConnectState() {
+        val rules = HostingRules(different = true, excludedEntry = setOf("M247"))
+        assertEquals(listOf(ManagerCmd.SetTunnelArgs(TunnelArgs(hosting = rules), active = null)), commands(base.copy(hosting = rules)))
+        assertEquals(listOf(ManagerCmd.SetTunnelArgs(TunnelArgs(), active = null)), commands(base, before = base.copy(hosting = rules)))
+        assertFalse(SettingsSync.tunChanged(base, base.copy(hosting = rules)))
     }
 
     @Test

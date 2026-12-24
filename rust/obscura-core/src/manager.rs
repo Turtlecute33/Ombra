@@ -32,6 +32,7 @@ use crate::{
     },
     errors::{ApiError, ConfigDirty, ConfigDirtyOrApiError, ConnectErrorCode},
     exit_selection::ExitSelector,
+    hosting::{self, HostingRules},
     logging::LogPersistence,
     manager_cmd::{ManagerCmdErrorCode, ManagerCmdOk, PeerUid},
     net::NetworkInterface,
@@ -126,7 +127,10 @@ pub enum VpnStatus {
     },
     Connected {
         tunnel_args: TunnelArgs,
+        /// Ombra patch P53: the JSON of the two servers has their hosting company, when it is known.
+        #[serde(serialize_with = "hosting::serialize_exit")]
         exit: OneExit,
+        #[serde(serialize_with = "hosting::serialize_relay")]
         relay: OneRelay,
         client_public_key: WgPubkey,
         exit_public_key: WgPubkey,
@@ -135,7 +139,7 @@ pub enum VpnStatus {
     Disconnected {},
 }
 
-/// Every field after `exit` is an Ombra addition (patch P1) with a serde default, so upstream JSON and older
+/// Every field after `exit` is an Ombra addition (patches P1 and P53) with a serde default, so upstream JSON and older
 /// config files still decode.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +152,9 @@ pub struct TunnelArgs {
     /// Tunnel MTU in `TunnelMode::WireguardUdp`. The other modes ignore it.
     #[serde(default)]
     pub udp_mtu: Option<u16>,
+    /// Which hosting companies the entry relay and the exit can be at (Ombra patch P53).
+    #[serde(default)]
+    pub hosting: HostingRules,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Default)]
@@ -560,7 +567,13 @@ mod tests {
         let args: TunnelArgs = serde_json::from_value(json!({"exit": {"any": {}}})).unwrap();
         assert_eq!(
             args,
-            TunnelArgs { exit: ExitSelector::Any {}, relay: RelaySelector::Any {}, mode: TunnelMode::Quic, udp_mtu: None }
+            TunnelArgs {
+                exit: ExitSelector::Any {},
+                relay: RelaySelector::Any {},
+                mode: TunnelMode::Quic,
+                udp_mtu: None,
+                hosting: HostingRules::default(),
+            }
         );
 
         // A config.json written before patch P1.
@@ -584,12 +597,14 @@ mod tests {
             "relay": {"country": {"country_code": "DE"}},
             "mode": "quic",
             "udpMtu": null,
+            "hosting": {"different": true, "excludedEntry": [], "excludedExit": ["M247"]},
         });
         let wireguard_udp = json!({
             "exit": {"exit": {"id": "NYC-001"}},
             "relay": {"relay": {"id": "relay-1"}},
             "mode": "wireguardUdp",
             "udpMtu": 1400,
+            "hosting": {"different": false, "excludedEntry": ["DataPacket", "IT7"], "excludedExit": []},
         });
         for json in [quic, wireguard_udp.clone()] {
             let args: TunnelArgs = serde_json::from_value(json.clone()).unwrap();
@@ -603,7 +618,13 @@ mod tests {
         assert_eq!(serde_json::to_value(TunnelMode::TcpTls).unwrap(), json!("tcpTls"));
         assert_eq!(
             serde_json::to_value(TunnelArgs::default()).unwrap(),
-            json!({"exit": {"any": {}}, "relay": {"any": {}}, "mode": "quic", "udpMtu": null})
+            json!({
+                "exit": {"any": {}},
+                "relay": {"any": {}},
+                "mode": "quic",
+                "udpMtu": null,
+                "hosting": {"different": false, "excludedEntry": [], "excludedExit": []},
+            })
         );
     }
 
@@ -615,6 +636,7 @@ mod tests {
                 "relay": {"city": {"country_code": "de", "city_code": "fra"}},
                 "mode": "tcpTls",
                 "udpMtu": null,
+                "hosting": {"different": true, "excludedEntry": [], "excludedExit": ["M247"]},
             },
             "active": true,
         }}))
@@ -625,7 +647,12 @@ mod tests {
         let fra = CityCode { country_code: CountryCode("de".into()), city_code: "fra".into() };
         assert_eq!(
             args,
-            TunnelArgs { relay: RelaySelector::City { city_code: fra }, mode: TunnelMode::TcpTls, ..Default::default() }
+            TunnelArgs {
+                relay: RelaySelector::City { city_code: fra },
+                mode: TunnelMode::TcpTls,
+                hosting: HostingRules { different: true, excluded_exit: ["M247".to_owned()].into(), ..Default::default() },
+                ..Default::default()
+            }
         );
 
         let cmd: ManagerCmd = serde_json::from_value(json!({"setTunnelArgs": {"args": {"exit": {"any": {}}}, "active": true}})).unwrap();
@@ -642,7 +669,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             json!({"connecting": {
-                "tunnelArgs": {"exit": {"any": {}}, "relay": {"any": {}}, "mode": "quic", "udpMtu": null},
+                "tunnelArgs": {
+                    "exit": {"any": {}},
+                    "relay": {"any": {}},
+                    "mode": "quic",
+                    "udpMtu": null,
+                    "hosting": {"different": false, "excludedEntry": [], "excludedExit": []},
+                },
                 "connectError": "noRelay",
                 "reconnecting": false,
             }})

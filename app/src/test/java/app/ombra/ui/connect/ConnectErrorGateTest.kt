@@ -39,6 +39,7 @@ class ConnectErrorGateTest {
             ConnectErrorCode.InvalidAccountId,
             ConnectErrorCode.NoSlotsLeft,
             ConnectErrorCode.NoLongerSupported,
+            ConnectErrorCode.NoAllowedServer,
             ConnectErrorCode.NotLoggedIn,
             ConnectErrorCode.UdpHandshakeFailed,
         )

@@ -12,6 +12,8 @@ mod datagram_coalescer;
 pub mod errors;
 pub mod exit_selection;
 pub mod ffi_helpers;
+pub mod hosting;
+mod hosting_table;
 pub mod int_helper;
 pub mod manager;
 pub mod manager_cmd;

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
@@ -45,12 +47,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.ombra.R
+import app.ombra.ui.settings.HostingMark
 import app.ombra.ui.theme.OmbraTheme
 import app.ombra.ui.theme.Spacing
 
 /**
  * One hop of the route. All null means automatic (the core picks the fastest). [detail] is the
- * exit provider or a chosen server id.
+ * exit operator, the hosting provider (while a hosting rule applies) or a chosen server id.
  */
 @Immutable
 data class Hop(val countryCode: String? = null, val city: String? = null, val detail: String? = null) {
@@ -64,7 +67,8 @@ data class Hop(val countryCode: String? = null, val city: String? = null, val de
 /**
  * The path of the traffic: this device, entry relay, exit, internet. Entry and exit open the
  * location picker. The rail turns green while protected. [onRotateExit] changes the exit to another
- * server of the same city; null when there is no other server.
+ * server of the same city; null when there is no other server. [hosting] adds a row with the hosting
+ * rules that opens their page; null adds nothing.
  */
 @Composable
 fun RouteCard(
@@ -75,6 +79,8 @@ fun RouteCard(
     onExitClick: () -> Unit,
     onRotateExit: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    hosting: HostingMark? = null,
+    onHostingClick: () -> Unit = {},
 ) {
     val rail by animateColorAsState(
         if (protected) OmbraTheme.status.success else MaterialTheme.colorScheme.outlineVariant,
@@ -105,6 +111,7 @@ fun RouteCard(
                 onRotate = onRotateExit,
             )
             EndStop(Icons.Globe, stringResource(R.string.route_internet), rail, top = true)
+            if (hosting != null) HostingStop(hosting, onHostingClick)
         }
     }
 }
@@ -185,6 +192,37 @@ private fun HopStop(
     }
 }
 
+/** The hosting rules in one line, below the route. */
+@Composable
+private fun HostingStop(mark: HostingMark, onClick: () -> Unit) {
+    HorizontalDivider(Modifier.padding(top = Spacing.xs), color = MaterialTheme.colorScheme.outlineVariant)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClickLabel = stringResource(R.string.route_open_hosting), role = Role.Button, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(RailColumn), contentAlignment = Alignment.Center) {
+            Icon(Icons.Host, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+        }
+        Text(
+            hostingMarkText(mark),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            Icons.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = Spacing.l),
+        )
+    }
+}
+
 /** One full turn of the icon for each tap, so the tap shows before the core answers. */
 @Composable
 private fun RotateButton(onClick: () -> Unit) {
@@ -255,4 +293,11 @@ private fun hopSubtitle(hop: Hop): String? = when {
     hop.city != null -> listOfNotNull(hop.countryCode?.let { countryName(it) }, hop.detail).joinToString(" · ")
     hop.countryCode != null -> stringResource(R.string.route_any_city)
     else -> null
+}
+
+@Composable
+private fun hostingMarkText(mark: HostingMark): String = when {
+    mark.excluded == 0 -> stringResource(R.string.route_hosting_different)
+    mark.different -> pluralStringResource(R.plurals.route_hosting_different_excluded, mark.excluded, mark.excluded)
+    else -> pluralStringResource(R.plurals.route_hosting_excluded, mark.excluded, mark.excluded)
 }

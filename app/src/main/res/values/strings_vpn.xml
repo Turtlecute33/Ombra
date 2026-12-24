@@ -10,4 +10,5 @@
     <string name="notification_problem_no_slots">All device slots of your account are in use. Disconnect another device, then try again.</string>
     <string name="notification_problem_login">Open Ombra and log in again.</string>
     <string name="notification_problem_update">This version of Ombra is too old to connect. Update the app.</string>
+    <string name="notification_problem_hosting">Your hosting provider rules stopped the connection. Open Ombra to fix this.</string>
 </resources>

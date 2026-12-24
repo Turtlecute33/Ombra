@@ -166,6 +166,13 @@
               "country_code": "US"
             }
           },
+          "hosting": {
+            "different": true,
+            "excludedEntry": [],
+            "excludedExit": [
+              "M247"
+            ]
+          },
           "mode": "wireguardUdp",
           "relay": {
             "city": {
@@ -198,6 +205,11 @@
               "id": "NYC-001"
             }
           },
+          "hosting": {
+            "different": false,
+            "excludedEntry": [],
+            "excludedExit": []
+          },
           "mode": "tcpTls",
           "relay": {
             "relay": {
@@ -226,6 +238,7 @@
       "apiRateLimitExceeded",
       "apiUnreachable",
       "invalidAccountId",
+      "noAllowedServer",
       "noInternet",
       "noLongerSupported",
       "noRelay",
@@ -264,6 +277,872 @@
       "wireguardUdp"
     ]
   },
+  "hosting": [
+    {
+      "allowed": true,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": true,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": false,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": []
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "A",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": true,
+      "entry": "B",
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": "B",
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "A",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": "B",
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    },
+    {
+      "allowed": false,
+      "entry": null,
+      "exit": null,
+      "rules": {
+        "different": true,
+        "excludedEntry": [
+          "A"
+        ],
+        "excludedExit": [
+          "B"
+        ]
+      }
+    }
+  ],
   "results": {
     "apiGetAccountInfo": {
       "active": true,
@@ -315,6 +1194,7 @@
             "city_name": "New York",
             "country_code": "US",
             "datacenter_id": 42,
+            "hosting": "DataPacket",
             "id": "NYC-001",
             "provider_homepage_url": "https://mullvad.net",
             "provider_id": "us-nyc-wg-301",
@@ -333,8 +1213,9 @@
           "city_code": "fra",
           "city_name": "Frankfurt",
           "country_code": "DE",
+          "hosting": "Test B",
           "id": "relay-1",
-          "ip_v4": "192.0.2.10",
+          "ip_v4": "198.51.100.7",
           "ports": [
             443,
             8443
@@ -435,6 +1316,7 @@
             "city_name": "New York",
             "country_code": "US",
             "datacenter_id": 42,
+            "hosting": "DataPacket",
             "id": "NYC-001",
             "provider_homepage_url": "https://mullvad.net",
             "provider_id": "us-nyc-wg-301",
@@ -447,8 +1329,9 @@
             "city_code": "fra",
             "city_name": "Frankfurt",
             "country_code": "DE",
+            "hosting": "Test B",
             "id": "relay-1",
-            "ip_v4": "192.0.2.10",
+            "ip_v4": "198.51.100.7",
             "ports": [
               443,
               8443
@@ -466,6 +1349,13 @@
               "country": {
                 "country_code": "US"
               }
+            },
+            "hosting": {
+              "different": true,
+              "excludedEntry": [],
+              "excludedExit": [
+                "M247"
+              ]
             },
             "mode": "wireguardUdp",
             "relay": {
@@ -535,6 +1425,13 @@
               "country": {
                 "country_code": "US"
               }
+            },
+            "hosting": {
+              "different": true,
+              "excludedEntry": [],
+              "excludedExit": [
+                "M247"
+              ]
             },
             "mode": "wireguardUdp",
             "relay": {
