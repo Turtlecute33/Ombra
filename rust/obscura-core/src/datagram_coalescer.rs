@@ -18,7 +18,17 @@
 //! All messages of one `send` call after a quiet moment go at once (Ombra patch P26): quinn has them all before it
 //! builds a packet, so they share packets without a wait. The first packet after a second of silence comes with a
 //! liveness probe in the same call, and before this it waited the 2 ms behind that probe.
+//!
+//! On macOS the wait follows the path (Ombra patch P58): it is a twelfth of the round-trip time to the relay, from 0.5
+//! to 2 ms, and it counts from the last packet that went out, not from the first message that waits. With the 2 ms, a
+//! small packet waited up to 3.7 ms during a download, because the timer has steps of 1 ms and macOS ends it a quarter
+//! late: this was most of the delay that the client adds to a tunnel with a ping of 11 ms. A fixed short wait is not
+//! safe: with 0.5 ms, the padded packets of a 25 Mbit/s download filled an uplink of 10 Mbit/s, and the ping was 214 ms
+//! in place of 17. With this rule, a queue on the uplink makes the round-trip time longer, and the wait with it, up to
+//! the 2 ms of before. As before, only the size of a message and the path set the wait, not what the message holds.
+//! Android keeps the 2 ms: the uplink of a phone is often slow.
 
+use crate::MAC_CLIENT;
 use crate::tokio::AbortOnDrop;
 use bytes::Bytes;
 use smallvec::SmallVec;
@@ -34,6 +44,13 @@ const SMALL_MESSAGE_SIZE: usize = 600;
 const BATCH_SIZE: usize = 1250;
 
 const MAX_DELAY: Duration = Duration::from_millis(2);
+
+/// The shortest wait on macOS (P58): it limits the number of padded packets on a very short path.
+const MIN_DELAY: Duration = Duration::from_micros(500);
+
+/// The part of the round-trip time that is the wait on macOS (P58). A larger number gives a shorter wait: with 16, a
+/// download at 25 Mbit/s filled an uplink of 5 Mbit/s (ping 25 ms, with 12 it is 20 ms, with the 2 ms 19).
+const RTT_PART: u32 = 12;
 
 /// The DATAGRAM frame type and its 2-byte length, which each message adds to the packet.
 const DATAGRAM_FRAME_OVERHEAD: usize = 3;
@@ -54,7 +71,7 @@ struct Shared {
 
 impl DatagramCoalescer {
     pub fn spawn(conn: quinn::Connection) -> Self {
-        let batch = Mutex::new(Batch::default());
+        let batch = Mutex::new(Batch { follows_path: MAC_CLIENT, ..Batch::default() });
         let shared = Arc::new(Shared { conn, batch, batch_started: Notify::new() });
         let flush_task = AbortOnDrop::spawn(flush_when_due(shared.clone()));
         Self { shared, _flush_task: flush_task }
@@ -67,6 +84,9 @@ impl DatagramCoalescer {
         let now = Instant::now();
         let mut ready = Messages::new();
         let mut batch = self.shared.batch.lock().unwrap();
+        if batch.follows_path {
+            batch.rtt = self.shared.conn.rtt();
+        }
         let due_before = batch.due;
         if batch.is_quiet(now) {
             ready.extend(messages);
@@ -124,12 +144,27 @@ struct Batch {
     due: Option<Instant>,
     /// When a message last went out.
     last_out: Option<Instant>,
+    /// macOS (P58): the wait follows `rtt` and counts from `last_out`.
+    follows_path: bool,
+    /// The round-trip time to the relay. Read only with `follows_path`.
+    rtt: Duration,
 }
 
 impl Batch {
-    /// Whether no message waits and none went out in the last 2 ms.
+    /// The wait of the small messages.
+    fn delay(&self) -> Duration {
+        match self.follows_path {
+            true => (self.rtt / RTT_PART).clamp(MIN_DELAY, MAX_DELAY),
+            false => MAX_DELAY,
+        }
+    }
+
+    /// Whether no message waits and none went out in the last 2 ms (macOS: in the last `delay`).
     fn is_quiet(&self, now: Instant) -> bool {
-        self.messages.is_empty() && self.last_out.is_none_or(|last_out| now.saturating_duration_since(last_out) >= MAX_DELAY)
+        self.messages.is_empty()
+            && self
+                .last_out
+                .is_none_or(|last_out| now.saturating_duration_since(last_out) >= self.delay())
     }
 
     /// Adds `message` when it is not quiet, and moves the messages that go out now to `ready`, in order. `room` is
@@ -145,7 +180,8 @@ impl Batch {
             self.take_all(now, ready);
         }
         if self.messages.is_empty() {
-            self.due = Some(now + MAX_DELAY);
+            let start = self.last_out.filter(|_| self.follows_path).unwrap_or(now);
+            self.due = Some(start + self.delay());
         }
         self.messages.push(message);
         self.size += size;
@@ -258,6 +294,37 @@ mod tests {
 
         assert!(!batch.is_quiet(due + us(1999)), "still busy right after the batch went out");
         assert!(batch.is_quiet(due + MAX_DELAY), "quiet again");
+    }
+
+    #[test]
+    fn on_macos_the_wait_follows_the_path_and_counts_from_the_last_packet() {
+        let us = Duration::from_micros;
+        let start = Instant::now();
+        let on_path = |rtt_ms| Batch { follows_path: true, rtt: Duration::from_millis(rtt_ms), ..busy_since(start) };
+        assert_eq!(on_path(0).delay(), MIN_DELAY);
+        assert_eq!(on_path(12).delay(), us(1000));
+        assert_eq!(on_path(60).delay(), MAX_DELAY, "a slow path, or a full uplink");
+        assert_eq!(Batch { follows_path: false, ..on_path(12) }.delay(), MAX_DELAY, "Android");
+
+        let mut batch = on_path(12);
+        let mut ready = Messages::new();
+        assert!(!batch.is_quiet(start + us(999)));
+        assert!(batch.is_quiet(start + us(1000)));
+        batch.push(message(0, 100), ROOM_AT_1350, start + us(700), &mut ready);
+        batch.push(message(1, 100), ROOM_AT_1350, start + us(900), &mut ready);
+        assert!(ready.is_empty());
+        assert_eq!(batch.due, Some(start + us(1000)), "not 1 ms after the first message");
+        batch.take_due(start + us(1000), &mut ready);
+        assert_eq!(ids(&ready), [0, 1]);
+
+        // The uplink fills while messages wait: they keep their time, and the next ones wait longer.
+        batch.push(message(2, 100), ROOM_AT_1350, start + us(1100), &mut ready);
+        batch.rtt = Duration::from_millis(60);
+        batch.push(message(3, 100), ROOM_AT_1350, start + us(1200), &mut ready);
+        assert_eq!(batch.due, Some(start + us(2000)));
+        batch.take_due(start + us(2000), &mut ready);
+        batch.push(message(4, 100), ROOM_AT_1350, start + us(2100), &mut ready);
+        assert_eq!(batch.due, Some(start + us(4000)));
     }
 
     #[test]

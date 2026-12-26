@@ -45,6 +45,13 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// The number of bytes that the connection received until now, before each `on_end_acks`
+    ///
+    /// Ombra patch Q4 (rust/UPSTREAM.md). The queue of what this endpoint receives makes the round-trip time longer
+    /// too, so a controller that uses the round-trip time must know about it.
+    #[allow(unused_variables)]
+    fn on_received(&mut self, total_bytes: u64) {}
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
@@ -64,6 +71,13 @@ pub trait Controller: Send + Sync {
 
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
+
+    /// The window from which the pacer takes its rate. A window above `u32::MAX` turns the pacer off
+    ///
+    /// Ombra patch Q4 (rust/UPSTREAM.md).
+    fn pacing_window(&self) -> u64 {
+        self.window()
+    }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {

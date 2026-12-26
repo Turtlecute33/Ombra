@@ -12,6 +12,7 @@
 //! lines that `scripts/lab.zsh compare` reads, to compare two builds.
 
 mod bench;
+mod utun;
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -24,6 +25,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::runtime::{Builder, Handle};
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, interval, sleep_until};
@@ -150,8 +152,8 @@ impl Link {
 }
 
 /// A UDP forwarder between the client and `upstream` that shapes each direction as its `Link` says.
-struct ShapedPath {
-    addr: SocketAddr,
+pub(crate) struct ShapedPath {
+    pub(crate) addr: SocketAddr,
     link: Arc<Mutex<Link>>,
     drops: Arc<AtomicU64>,
     /// Bytes that the uplink and the downlink carried.
@@ -189,6 +191,17 @@ impl ShapedPath {
         );
         let tasks = [AbortOnDrop::spawn(uplink), AbortOnDrop::spawn(downlink)];
         Self { addr, link, drops, up_bytes, down_bytes, _tasks: tasks }
+    }
+
+    /// A fast path with this round-trip time, for the tests of other modules.
+    #[cfg_attr(feature = "phone", allow(dead_code))]
+    pub(crate) fn with_rtt(upstream: SocketAddr, rtt_ms: u64) -> Self {
+        Self::spawn(upstream, Link::uplink(1000, rtt_ms, 100), 1)
+    }
+
+    #[cfg_attr(feature = "phone", allow(dead_code))]
+    pub(crate) fn set_rtt(&self, rtt_ms: u64) {
+        self.set(Link::uplink(1000, rtt_ms, 100));
     }
 
     fn set(&self, link: Link) {
@@ -305,6 +318,8 @@ struct Flow {
     srtt: Option<Duration>,
     acked: u64,
     losses: u64,
+    /// The kernel told the flow to wait (`utun.rs`).
+    held: bool,
 }
 
 impl Flow {
@@ -321,7 +336,23 @@ impl Flow {
             srtt: None,
             acked: 0,
             losses: 0,
+            held: false,
         }
+    }
+
+    /// Whether the kernel holds the flow now. The start of this counts as a loss for the window, but no packet is lost
+    /// (`inp_fc_throttle_tcp` in XNU).
+    fn set_held(&mut self, held: bool) {
+        if held && !self.held && self.next >= self.recovery_end {
+            self.back_off();
+        }
+        self.held = held;
+    }
+
+    fn back_off(&mut self) {
+        self.ssthresh = (self.cwnd / 2.0).max(2.0);
+        self.cwnd = self.ssthresh;
+        self.recovery_end = self.next;
     }
 
     fn on_reply(&mut self, seq: u16, now: Instant) {
@@ -338,9 +369,7 @@ impl Flow {
         }
         if position > 0 {
             self.losses += position as u64;
-            self.ssthresh = (self.cwnd / 2.0).max(2.0);
-            self.cwnd = self.ssthresh;
-            self.recovery_end = self.next;
+            self.back_off();
         } else if self.cwnd < self.ssthresh {
             self.cwnd += 1.0;
         } else {
@@ -362,7 +391,7 @@ impl Flow {
     }
 
     fn fill(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
-        while (self.open.len() as f64) < self.cwnd.min(30_000.0) {
+        while !self.held && (self.open.len() as f64) < self.cwnd.min(30_000.0) {
             out.push(match self.download {
                 true => download_request(self.id, self.next as u16),
                 false => marked_echo(self.id, self.next as u16, PACKET_SIZE, UPLOAD_MARKER),
@@ -380,6 +409,16 @@ struct Phase {
     flows: usize,
     /// Keep the flows of the phase before (the same number), instead of new ones.
     keep: bool,
+    /// Download flows that run at the same time as the `flows` of an upload.
+    downloads: usize,
+}
+
+impl Phase {
+    /// The queue of these downloads makes the RTT of the upload longer, and their ACKs share its uplink.
+    const fn with_downloads(mut self, downloads: usize) -> Self {
+        self.downloads = downloads;
+        self
+    }
 }
 
 /// How a run sends: padding, the ping gap (none: no pings), downloads instead of uploads.
@@ -391,9 +430,12 @@ struct Opts {
     /// A stream from the exit that needs almost no packet from the client, as a video that is only received: one small
     /// request each gap asks for this number of full-size packets.
     stream: Option<(u16, Duration)>,
+    /// A stand-in for the utun of macOS between the apps and the tunnel, whose reader has backpressure or not. The client
+    /// then runs on one worker thread, as in the Mac daemon.
+    utun: Option<bool>,
 }
 
-const STEALTH: Opts = Opts { padding: true, ping_gap: Some(PING_GAP), download: false, stream: None };
+const STEALTH: Opts = Opts { padding: true, ping_gap: Some(PING_GAP), download: false, stream: None, utun: None };
 
 /// Runs the phases on one tunnel in Stealth mode with padding, and prints one line for each phase.
 async fn run(name: &str, phases: &[Phase]) {
@@ -419,24 +461,37 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
     let relay = TestRelay::spawn();
     let seed = env_number("LAB_SEED").unwrap_or(1) + run as u64;
     let path = ShapedPath::spawn(relay.addr, phases[0].link, seed);
-    let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
-    let tuning = QuicTuning { frame_padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
-    let handshaking = QuicWgConnHandshaking::start_quic("lab".into(), &endpoint, path.addr, relay.cert.clone(), DEFAULT_RELAY_SNI, tuning)
-        .await
-        .unwrap();
-    let key = relay.client_secret_key();
-    let conn = QuicWgConn::connect(handshaking, key, relay.exit_public_key, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, Uuid::new_v4());
-    let conn = Arc::new(conn.await.unwrap());
+    let one_worker = opts
+        .utun
+        .map(|_| Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap());
+    let client = one_worker.as_ref().map_or_else(Handle::current, |runtime| runtime.handle().clone());
+    let (addr, cert, key, exit_key) = (path.addr, relay.cert.clone(), relay.client_secret_key(), relay.exit_public_key);
+    let connect = async move {
+        let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
+        let tuning = QuicTuning { frame_padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
+        let handshaking = QuicWgConnHandshaking::start_quic("lab".into(), &endpoint, addr, cert, DEFAULT_RELAY_SNI, tuning)
+            .await
+            .unwrap();
+        let conn = QuicWgConn::connect(handshaking, key, exit_key, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, Uuid::new_v4());
+        Arc::new(conn.await.unwrap())
+    };
+    let conn = client.spawn(connect).await.unwrap();
     let sender = QuicWgConnPacketSender::new(Some(&conn));
+    let utun = opts.utun.map(|backpressure| {
+        let utun = Arc::new(utun::Utun::default());
+        client.spawn(utun.clone().forward(sender.clone(), backpressure));
+        utun
+    });
     let (replies, mut received) = mpsc::unbounded_channel::<Vec<Bytes>>();
     let receiver_conn = conn.clone();
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receiver_ended = ended.clone();
-    let _receiver = AbortOnDrop::spawn(async move {
+    let receiver = async move {
         let error = receiver_conn.forward_to(|packets| drop(replies.send(std::mem::take(packets)))).await;
         println!("  tunnel ended: {error:?}");
         receiver_ended.store(true, Ordering::Relaxed);
-    });
+    };
+    let _receiver = AbortOnDrop::from(client.spawn(receiver));
 
     println!("\n{name}");
     println!(
@@ -450,11 +505,12 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
     for (index, phase) in phases.iter().enumerate() {
         path.set(phase.link);
         if !phase.keep {
-            flows = (0..phase.flows)
-                .map(|flow| Flow::new(u16::try_from(index * 16 + flow + 1).unwrap(), opts.download))
+            flows = (0..phase.flows + phase.downloads)
+                .map(|flow| Flow::new(u16::try_from(index * 16 + flow + 1).unwrap(), opts.download || flow >= phase.flows))
                 .collect();
         }
-        let acked_before: u64 = flows.iter().map(|flow| flow.acked).sum();
+        let acked = |flows: &[Flow], download: bool| flows.iter().filter(|flow| flow.download == download).map(|flow| flow.acked).sum::<u64>();
+        let acked_before = [opts.download, !opts.download].map(|download| acked(&flows, download));
         let losses_before: u64 = flows.iter().map(|flow| flow.losses).sum();
         let (stats_before, drops_before) = (conn.quic_stats().unwrap(), path.drops.load(Ordering::Relaxed));
         let up_bytes_before = path.up_bytes.load(Ordering::Relaxed);
@@ -489,9 +545,11 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
                     }
                 }
                 _ = tick.tick() => {}
+                Some(()) = async { utun.as_ref()?.released().await; Some(()) } => {}
             }
             let now = Instant::now();
             for flow in &mut flows {
+                flow.set_held(utun.as_ref().is_some_and(|utun| utun.holds(flow.id)));
                 flow.check_timeout(now);
                 flow.fill(now, &mut out);
             }
@@ -511,13 +569,16 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
                 open_bursts.push_back((stream_seq.wrapping_sub(1), now));
                 next_burst += gap;
             }
-            if !out.is_empty() {
+            if let Some(utun) = &utun {
+                out.drain(..).for_each(|packet| utun.write(packet));
+            } else if !out.is_empty() {
                 sender.send(out.iter().map(Vec::as_slice));
                 out.clear();
             }
         }
         let stats = conn.quic_stats().unwrap();
-        let acked = flows.iter().map(|flow| flow.acked).sum::<u64>() - acked_before;
+        let [acked, other_acked] =
+            [(opts.download, acked_before[0]), (!opts.download, acked_before[1])].map(|(download, before)| acked(&flows, download) - before);
         let losses = flows.iter().map(|flow| flow.losses).sum::<u64>() - losses_before;
         pings.sort();
         let ms = |quantile: f64| {
@@ -544,6 +605,9 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
             ("tunnel_ended", f64::from(u8::from(ended.load(Ordering::Relaxed)))),
         ];
         let mut metrics = metrics;
+        if phase.downloads > 0 {
+            metrics.push(("mbit_down", mbit(other_acked * PACKET_SIZE as u64)));
+        }
         if opts.stream.is_some() {
             burst_times.sort();
             let burst_ms = |quantile: f64| {
@@ -580,11 +644,15 @@ async fn run_once(name: &str, opts: Opts, phases: &[Phase], run: usize) -> Vec<M
         print_metrics(name, phase.label, run, &metrics);
         results.push(metrics);
     }
+    if let Some(runtime) = one_worker {
+        // A runtime must not drop inside another one.
+        runtime.shutdown_background();
+    }
     results
 }
 
 const fn phase(label: &'static str, secs: u64, link: Link, flows: usize, keep: bool) -> Phase {
-    Phase { label, secs, link, flows, keep }
+    Phase { label, secs, link, flows, keep, downloads: 0 }
 }
 
 /// A slow uplink, as on mobile data: the case of the ping during an upload (review 2026-11-30, F3).
@@ -617,6 +685,42 @@ async fn lab_fast() {
             phase("idle", 2, link, 0, false),
             phase("4 flows, first 5 s", 5, link, 4, false),
             phase("4 flows, next 15 s", 15, link, 4, true),
+        ],
+    )
+    .await;
+}
+
+/// The link of the Mac on its home Wi-Fi: about 400 Mbit/s up, a near relay (idle ping 11 ms) and a deep buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 35 s"]
+async fn lab_mac() {
+    let link = Link::uplink(400, 11, 80);
+    run(
+        "400 Mbit/s up, RTT 11 ms, buffer 80 ms",
+        &[
+            phase("idle", 2, link, 0, false),
+            phase("4 flows, first 5 s", 5, link, 4, false),
+            phase("4 flows, next 10 s", 10, link, 4, true),
+            phase("idle", 1, link, 0, false),
+            phase("1 flow, 10 s", 10, link, 1, false),
+        ],
+    )
+    .await;
+}
+
+/// An upload, then a large download at the same time. The download fills the buffer of the downlink, so the RTT of the
+/// upload grows without a queue on the uplink: a limit of the window by delay must not make the upload slower then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 30 s"]
+async fn lab_upload_with_download() {
+    let mut link = Link::uplink(100, 11, 80);
+    link.down = Dir { mbit: 200, buffer_ms: 60, ..link.down };
+    run(
+        "100 Mbit/s up, 200 Mbit/s down, RTT 11 ms",
+        &[
+            phase("idle", 2, link, 0, false),
+            phase("4 uploads", 8, link, 4, false),
+            phase("4 uploads and 4 downloads", 18, link, 4, false).with_downloads(4),
         ],
     )
     .await;
@@ -657,7 +761,7 @@ async fn lab_handover() {
 
 /// Random loss of 1 % and 5 %, as on a bad radio link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "speed lab, about 45 s"]
+#[ignore = "speed lab, about 55 s"]
 async fn lab_loss() {
     let link = Link::uplink(50, 40, 100);
     run(
@@ -667,6 +771,8 @@ async fn lab_loss() {
             phase("4 flows, no loss", 10, link, 4, false),
             phase("4 flows, 1 % loss", 15, link.loss(10), 4, true),
             phase("4 flows, 5 % loss", 15, link.loss(50), 4, true),
+            // New flows: without the long windows that the flows bring from the phase without loss.
+            phase("4 new flows, 1 % loss", 10, link.loss(10), 4, false),
         ],
     )
     .await;
@@ -883,5 +989,31 @@ async fn lab_mtu_black_hole() {
             phase("1300-byte limit", 40, link.max_datagram(1300), 4, true),
         ];
         run_with(name, Opts { padding, ..STEALTH }, &phases).await;
+    }
+}
+
+/// Where the packets of an upload wait on macOS: in the send queue of quinn, or in the kernel in front of the utun (Ombra
+/// patch P60). `LAB_SECS` is the length of the last phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 2 min"]
+async fn lab_utun() {
+    let secs = env_number("LAB_SECS").unwrap_or(5);
+    for (name, link) in [
+        ("300 Mbit/s up, RTT 11 ms, buffer 50 ms", Link::uplink(300, 11, 50)),
+        ("400 Mbit/s up, RTT 11 ms, buffer 10 ms", Link::uplink(400, 11, 10)),
+        ("50 Mbit/s up, RTT 20 ms, buffer 100 ms", Link::uplink(50, 20, 100)),
+        ("10 Mbit/s up, RTT 40 ms, buffer 500 ms", Link::uplink(10, 40, 500)),
+    ] {
+        for flows in [1, 4] {
+            for backpressure in [false, true] {
+                let phases = [
+                    phase("idle", 1, link, 0, false),
+                    phase("first 2 s", 2, link, flows, false),
+                    phase("then", secs, link, flows, true),
+                ];
+                let name = format!("{name}, {flows} flows, backpressure {backpressure}");
+                run_with(&name, Opts { utun: Some(backpressure), ..STEALTH }, &phases).await;
+            }
+        }
     }
 }

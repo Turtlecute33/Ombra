@@ -13,6 +13,10 @@
 //! Mac: `scripts/lab.zsh run lab::bench::bench_padding`. Phone or emulator (Linux UDP with GSO and GRO, the real
 //! CPU): `scripts/lab.zsh run -d lab::bench::bench_padding`. Two builds in turn: `scripts/lab.zsh ab`.
 //! `LAB_REPEATS` (default 3), `LAB_SECS` (default 8) and `LAB_CASES` (a part of a case name) change the runs.
+//! `LAB_PATH=11,300,500,60` puts the link emulator of `lab.rs` between the client and the relay: the round-trip time in
+//! ms, the uplink and the downlink in Mbit/s, the buffer in ms. The loopback interface has almost no round-trip time, and
+//! the ACK timer of quinn and the coalescer follow it. `LAB_BURST=n` sends n units at the same time at a fixed rate, as
+//! a real download comes in bursts.
 //! `LAB_CLIENT_CPU=n` (Linux, Android) keeps the client thread on CPU n and the other threads off it: on a phone with
 //! fast and slow cores the CPU time of the same work changes with the core.
 //! The numbers are estimates for one machine: compare builds on the same machine, with the runs in turn. The CPU
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
-use super::{Metrics, PACKET_SIZE, PING_ID, echo, env_number, marked_echo, print_metrics, print_summary, repeats, reply_id_seq};
+use super::{Link, Metrics, PACKET_SIZE, PING_ID, ShapedPath, echo, env_number, marked_echo, print_metrics, print_summary, repeats, reply_id_seq};
 use crate::constants::DEFAULT_RELAY_SNI;
 use crate::net::{RelayEndpoint, new_quic, new_udp};
 use crate::quic_tuning::{MtuPolicy, QuicTuning, ack_frequency_enabled};
@@ -58,6 +62,8 @@ struct Load {
     max: bool,
     /// A fixed rate in Mbit/s.
     paced_mbit: Option<u64>,
+    /// The units that come at the same time at a fixed rate.
+    burst: u64,
     ping_gap: Duration,
 }
 
@@ -161,10 +167,12 @@ impl App {
             }
             return;
         };
-        let gap = Duration::from_nanos(2 * PACKET_SIZE as u64 * 8_000 / mbit);
+        let gap = Duration::from_nanos(self.load.burst * 2 * PACKET_SIZE as u64 * 8_000 / mbit);
         let mut burst = 0;
         while now >= self.next_unit && burst < 32 {
-            self.send_unit(tun);
+            for _ in 0..self.load.burst {
+                self.send_unit(tun);
+            }
             self.next_unit += gap;
             burst += 1;
         }
@@ -352,13 +360,30 @@ fn runtime(name: &str, workers: usize, client: bool) -> Runtime {
 }
 
 /// Keeps the calling thread where its CPU time repeats best. macOS: the class that the performance cores take first.
+/// From a terminal it changes nothing: XNU holds the children of an app at the class DEFAULT, priority 31
+/// (`task_policy.c`, `tep_qos_ceiling`). `LAB_CLIENT_PRIORITY=n` (macOS) shows the client beside a CPU load: the client
+/// thread gets priority n, for example 31 (no class) or 37 (`USER_INITIATED`, the most that a daemon can have), and the
+/// relay and the apps get 47, so that the load does not delay them.
 /// Linux and Android with `LAB_CLIENT_CPU`: the client thread on that CPU and all other threads off it.
 fn place_thread(client: bool) {
     #[cfg(target_os = "macos")]
     // SAFETY: the call changes only the class of the calling thread.
     unsafe {
-        let _ = client;
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(priority) = env_number("LAB_CLIENT_PRIORITY") {
+        let mut policy = libc::thread_precedence_policy { importance: if client { priority as i32 - 31 } else { 16 } };
+        // SAFETY: the kernel reads one policy of this size, for the calling thread.
+        let result = unsafe {
+            libc::thread_policy_set(
+                libc::pthread_mach_thread_np(libc::pthread_self()),
+                libc::THREAD_PRECEDENCE_POLICY as u32,
+                (&raw mut policy).cast(),
+                libc::THREAD_PRECEDENCE_POLICY_COUNT,
+            )
+        };
+        assert_eq!(result, 0);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(client_cpu) = env_number("LAB_CLIENT_CPU") {
@@ -430,6 +455,18 @@ struct Snapshot {
     exit_rx_bytes: u64,
 }
 
+/// The link of `LAB_PATH`.
+fn lab_path() -> Option<Link> {
+    let text = std::env::var("LAB_PATH").ok()?;
+    let numbers: Vec<u64> = text.split(',').map(|number| number.parse().expect("LAB_PATH")).collect();
+    let [rtt_ms, up_mbit, down_mbit, buffer_ms] = numbers[..] else {
+        panic!("LAB_PATH needs 4 numbers")
+    };
+    let mut link = Link::uplink(up_mbit, rtt_ms, buffer_ms);
+    (link.down.mbit, link.down.buffer_ms) = (down_mbit, buffer_ms);
+    Some(link)
+}
+
 /// A tunnel in Stealth mode on the loopback interface: the client on one worker thread, the relay on three.
 struct Setup {
     conn: Arc<QuicWgConn>,
@@ -437,6 +474,7 @@ struct Setup {
     ended: Arc<AtomicBool>,
     tun: AppTun,
     relay: TestRelay,
+    _path: Option<ShapedPath>,
     client: Runtime,
     _endpoint: RelayEndpoint,
     _relay_runtime: Runtime,
@@ -447,7 +485,9 @@ impl Setup {
         let relay_runtime = runtime("lab-relay", 3, false);
         let relay = relay_runtime.block_on(async { TestRelay::spawn() });
         let client = runtime("lab-client", 1, true);
-        let (addr, cert, key, exit_key) = (relay.addr, relay.cert.clone(), relay.client_secret_key(), relay.exit_public_key);
+        let path = lab_path().map(|link| relay_runtime.block_on(async { ShapedPath::spawn(relay.addr, link, 1) }));
+        let addr = path.as_ref().map_or(relay.addr, |path| path.addr);
+        let (cert, key, exit_key) = (relay.cert.clone(), relay.client_secret_key(), relay.exit_public_key);
         let connect = async move {
             let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
             let tuning = QuicTuning { frame_padding: padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
@@ -461,7 +501,7 @@ impl Setup {
         let (conn, endpoint) = client.block_on(client.spawn(connect)).unwrap();
         let ended = Arc::new(AtomicBool::new(false));
         let tun = AppTun::attach(&client, &conn, ended.clone());
-        Self { conn, ended, tun, relay, client, _endpoint: endpoint, _relay_runtime: relay_runtime }
+        Self { conn, ended, tun, relay, _path: path, client, _endpoint: endpoint, _relay_runtime: relay_runtime }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -527,6 +567,7 @@ impl Setup {
             ),
             ("wire_up_mbit", mbit(tx.bytes - tx_before.bytes)),
             ("wire_down_mbit", mbit(rx.bytes - rx_before.bytes)),
+            ("udp_tx_per_s", (tx.datagrams - tx_before.datagrams) as f64 / elapsed),
             ("udp_tx_per_syscall", per(tx.datagrams - tx_before.datagrams, tx.ios - tx_before.ios)),
             ("acks_tx_per_s", (after.quic.frame_tx.acks - before.quic.frame_tx.acks) as f64 / elapsed),
             ("quic_lost", (after.quic.path.lost_packets - before.quic.path.lost_packets) as f64),
@@ -556,7 +597,8 @@ impl Setup {
 }
 
 fn cases() -> Vec<(&'static str, Load)> {
-    let load = |direction, max, paced_mbit| Load { direction, max, paced_mbit, ping_gap: Duration::from_millis(20) };
+    let burst = env_number("LAB_BURST").unwrap_or(1);
+    let load = |direction, max, paced_mbit| Load { direction, max, paced_mbit, burst, ping_gap: Duration::from_millis(20) };
     let all = vec![
         ("idle", Load { ping_gap: Duration::from_millis(10), ..load(Direction::Up, false, None) }),
         ("upload max", load(Direction::Up, true, None)),

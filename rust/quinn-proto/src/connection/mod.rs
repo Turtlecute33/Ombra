@@ -633,7 +633,7 @@ impl Connection {
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        self.path.congestion.pacing_window(), // Ombra patch Q4
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
@@ -1533,6 +1533,10 @@ impl Connection {
             }
         }
 
+        // Ombra patch Q4
+        self.path
+            .congestion
+            .on_received(self.stats.udp_rx.bytes);
         self.path.congestion.on_end_acks(
             now,
             self.path.in_flight.bytes,

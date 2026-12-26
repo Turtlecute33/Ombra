@@ -1,3 +1,4 @@
+use crate::MAC_CLIENT;
 use crate::wake_instant::WakeInstant;
 use etherparse::{IcmpEchoHeader, Icmpv4Type, PacketBuilder, SlicedPacket, TransportSlice};
 use rand::{RngCore, thread_rng};
@@ -8,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 const MAX_ALLOWED_LOST_PROBES: usize = 4;
-const MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP: usize = 1;
+const MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP: usize = if MAC_CLIENT { 0 } else { 1 };
 const BUSY_PING_PERIOD: Duration = Duration::from_secs(1);
 const IDLE_PING_PERIOD: Duration = Duration::from_secs(55);
 const_assert_ne!(
@@ -20,6 +21,12 @@ const_assert_ne!(
 );
 const MIN_PROBE_LOST_PERIOD: Duration = Duration::from_secs(1);
 const MAX_PROBE_LOST_PERIOD: Duration = Duration::from_secs(30);
+/// The check after a wake or a move, until a probe is answered. macOS (Ombra patch P55): a probe each 250 ms, and the
+/// tunnel is dead when none of them has an answer 2 s after the first one. The Wi-Fi of a Mac works again about 0.4 s
+/// after the wake (system log, 2026-12-25), so the first probe is lost. With one probe each second, as on the phone,
+/// a dead tunnel is also found after 2 s, but one that lives was kept only when the network was back 1 s after the wake.
+const MIN_PROBE_LOST_PERIOD_AFTER_SLEEP: Duration = if MAC_CLIENT { Duration::from_secs(2) } else { MIN_PROBE_LOST_PERIOD };
+const MIN_PING_PERIOD_AFTER_SLEEP: Duration = Duration::from_millis(250);
 const SLOW_PONG_WINDOW: u32 = 100;
 /// Ombra patch P4 (B1 guard 2): with the MTU floor, every 10th busy probe is a large one.
 const LARGE_PROBE_INTERVAL: u32 = 10;
@@ -101,11 +108,22 @@ impl LivenessChecker {
     }
 
     fn probe_lost_period(&self) -> Duration {
-        self.slowest_pongs
-            .front()
-            .map(|pong| pong.rtt * 2)
-            .unwrap_or(MIN_PROBE_LOST_PERIOD)
-            .clamp(MIN_PROBE_LOST_PERIOD, MAX_PROBE_LOST_PERIOD)
+        let min = if self.is_waking {
+            MIN_PROBE_LOST_PERIOD_AFTER_SLEEP
+        } else {
+            MIN_PROBE_LOST_PERIOD
+        };
+        self.twice_the_slowest_rtt().clamp(min, MAX_PROBE_LOST_PERIOD)
+    }
+
+    /// Zero without a pong.
+    fn twice_the_slowest_rtt(&self) -> Duration {
+        self.slowest_pongs.front().map(|pong| pong.rtt * 2).unwrap_or_default()
+    }
+
+    /// Whether no probe was answered since the last wake or move.
+    pub fn is_waking(&self) -> bool {
+        self.is_waking
     }
 
     // returns the number of likely lost probes, as well as when the next one would be considered lost
@@ -227,7 +245,10 @@ impl LivenessChecker {
             return LivenessCheckerPoll::LargeProbesLost;
         }
 
-        let ping_period = if self.sent_user_traffic_since_last_ping || lost_probes != 0 {
+        let ping_period = if MAC_CLIENT && self.is_waking {
+            // On a slow path not faster than the answers come, because each probe can carry a new handshake.
+            self.twice_the_slowest_rtt().clamp(MIN_PING_PERIOD_AFTER_SLEEP, BUSY_PING_PERIOD)
+        } else if self.sent_user_traffic_since_last_ping || lost_probes != 0 {
             BUSY_PING_PERIOD
         } else {
             IDLE_PING_PERIOD
@@ -244,7 +265,9 @@ impl LivenessChecker {
 
         if self.last_ping_sent_at.is_none_or(|last_ping| last_ping + ping_period <= now) {
             tracing::info!(message_id = "7UnUaqos", "liveness checker poll returning SendPacket",);
-            let busy = self.sent_user_traffic_since_last_ping;
+            // No large probe before the first answer after a wake or a move: with a probe each 250 ms (P55), three of them would be
+            // lost before the network works, and guard 2 would take that for a small MTU.
+            let busy = self.sent_user_traffic_since_last_ping && !(MAC_CLIENT && self.is_waking);
             return LivenessCheckerPoll::SendPacket(self.send_ping(now, busy));
         }
 
@@ -699,6 +722,78 @@ mod tests {
         assert_eq!(checker.probe_lost_period(), high_rtt * 2, "wake keeps adapted RTT");
 
         let _ = checker.rebind(true);
-        assert_eq!(checker.probe_lost_period(), MIN_PROBE_LOST_PERIOD, "rebind resets RTT for new network");
+        assert_eq!(
+            checker.probe_lost_period(),
+            MIN_PROBE_LOST_PERIOD_AFTER_SLEEP,
+            "rebind resets RTT for new network"
+        );
+    }
+
+    /// Without padding, an app that sends all the time, and a network that works only 1.6 s after the move: the lost probes
+    /// must not look like a small MTU.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[test]
+    fn after_a_move_no_large_probe_goes_before_the_first_answer() {
+        let mut checker = LivenessChecker::new(SMALL, Some(LARGE), CLIENT_IP, GATEWAY_IP);
+        let _ = checker.rebind(true);
+        let start = WakeInstant::now();
+        let (mut now, mut answered) = (start, false);
+        while now.saturating_duration_since(start) < Duration::from_secs(4) {
+            let _ = checker.sent_traffic_at(now);
+            match checker.poll_at(now) {
+                LivenessCheckerPoll::SendPacket(probe) if now.saturating_duration_since(start) >= Duration::from_millis(1600) => {
+                    answered |= checker.process_potential_probe_response_at(&pong(&probe), now).is_some();
+                }
+                LivenessCheckerPoll::SendPacket(_) => {}
+                LivenessCheckerPoll::AliveUntil(next) => now = next,
+                end @ (LivenessCheckerPoll::Dead | LivenessCheckerPoll::LargeProbesLost) => panic!("{end:?}"),
+            }
+        }
+        assert!(answered);
+    }
+
+    /// Ombra patch P55: the number of probes and the time from a wake until the tunnel is dead, without an answer.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    fn probes_until_dead(checker: &mut LivenessChecker, wake: WakeInstant) -> (usize, Duration) {
+        let (mut now, mut probes) = (wake, 1);
+        loop {
+            match checker.poll_at(now) {
+                LivenessCheckerPoll::SendPacket(_) => probes += 1,
+                LivenessCheckerPoll::AliveUntil(next) => now = next,
+                LivenessCheckerPoll::Dead => return (probes, now.saturating_duration_since(wake)),
+                LivenessCheckerPoll::LargeProbesLost => unreachable!("no large probes"),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[test]
+    fn after_a_wake_a_probe_goes_each_250_ms_and_the_tunnel_is_dead_after_2_s() {
+        let near = |time: Duration, ms: u64| time.abs_diff(Duration::from_millis(ms)) < Duration::from_millis(50);
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let _ = checker.wake();
+        let (probes, time) = probes_until_dead(&mut checker, WakeInstant::now());
+        assert!(probes == 8 && near(time, 2000), "{probes} probes, {time:?}");
+
+        // An answer to any of them ends the check: the next probe is the idle one.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let _ = checker.wake();
+        let now = WakeInstant::now() + Duration::from_millis(1900);
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(now) else {
+            panic!("no second probe")
+        };
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), now).is_some());
+        assert!(!checker.is_waking());
+        assert!(matches!(
+            checker.poll_at(now + Duration::from_secs(5)),
+            LivenessCheckerPoll::AliveUntil(_)
+        ));
+
+        // On a slow path, the probes and the end wait for the time that the answers took before.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        checker.update_slowest_pongs_list(0, Duration::from_millis(1200));
+        let _ = checker.wake();
+        let (probes, time) = probes_until_dead(&mut checker, WakeInstant::now());
+        assert!(probes == 3 && near(time, 2400), "{probes} probes, {time:?}");
     }
 }

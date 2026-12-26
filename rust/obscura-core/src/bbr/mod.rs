@@ -9,6 +9,7 @@
 //!   send queue dropped the packets (device test 2026-11-10, `docs/research/device-test.md`).
 //! - The random start of the gain cycle comes from `rand` (no `rand_pcg`). No `metrics` (only for qlog), and no code
 //!   that only ProbeRTT or a caller outside this crate used.
+//! - A limit of the window by delay (`delay_cap.rs`, Ombra patch P59).
 //!
 //! Keep the rest equal to quinn: after a quinn update, compare with its `bbr/` directory (this copy has the format of
 //! this crate's `rustfmt.toml`).
@@ -23,13 +24,19 @@ use quinn_proto::RttEstimator;
 use rand::Rng;
 
 use self::bw_estimation::BandwidthEstimation;
+use self::delay_cap::DelayCap;
 use self::min_max::MinMax;
 
 mod bw_estimation;
+mod delay_cap;
 mod min_max;
 
 /// quinn's `congestion::BASE_DATAGRAM_SIZE`.
 const BASE_DATAGRAM_SIZE: u64 = 1200;
+
+/// The limit of the window by delay (Ombra patch P59). Not on Android until a test on a phone, where other things than
+/// the queue of the network make the RTT longer: the CPU, and the power save of the radio.
+const LIMIT_BY_DELAY: bool = crate::MAC_CLIENT;
 
 /// Experimental! Use at your own risk.
 ///
@@ -68,6 +75,8 @@ pub struct Bbr {
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
     ack_aggregation: AckAggregationState,
+    delay_cap: DelayCap,
+    received_bytes: u64,
 }
 
 impl Bbr {
@@ -104,6 +113,8 @@ impl Bbr {
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
+            delay_cap: DelayCap::new(),
+            received_bytes: 0,
         }
     }
 
@@ -325,9 +336,17 @@ impl Controller for Bbr {
         self.max_bandwidth.on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
         self.min_rtt = rtt.min();
+        self.delay_cap.on_ack(now, sent);
+    }
+
+    fn on_received(&mut self, total_bytes: u64) {
+        self.received_bytes = total_bytes;
     }
 
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest_packet_num_acked: Option<u64>) {
+        // The limit by delay is not the bandwidth of the path. Without this, BBR leaves Startup while the limit holds, and when
+        // the limit goes away its own window can be too small for the path (Ombra patch P59).
+        let app_limited = app_limited || self.delay_cap.window().is_some();
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self
             .ack_aggregation
@@ -363,6 +382,11 @@ impl Controller for Bbr {
         self.calculate_cwnd(bytes_acked, excess_acked);
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
+        if LIMIT_BY_DELAY {
+            self.delay_cap
+                .on_end_acks(now, bytes_acked, in_flight, self.received_bytes, self.current_mtu);
+        }
+
         self.prev_in_flight_count = in_flight;
         self.loss_state.reset();
     }
@@ -379,10 +403,21 @@ impl Controller for Bbr {
     }
 
     fn window(&self) -> u64 {
+        // The limit replaces the window of this BBR. With a limit the connection is no longer app-limited, so BBR leaves
+        // Startup, and after each random loss its recovery window then held back the packets that came next.
+        if let Some(limit) = self.delay_cap.window() {
+            return limit;
+        }
         if self.recovery_state.in_recovery() && self.mode != Mode::Startup {
             return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
+    }
+
+    /// With a window that has a limit, quinn's pacer held back the bursts of the inner TCP flows, which come when their
+    /// ACKs waited behind a download, and the datagram queue dropped them (Ombra patch P59).
+    fn pacing_window(&self) -> u64 {
+        if LIMIT_BY_DELAY { u64::MAX } else { self.window() }
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -545,5 +580,74 @@ mod tests {
         }
         assert!(bbr.is_at_full_bandwidth);
         assert!(steady < BbrConfig::default().initial_window, "the window follows the estimate");
+    }
+
+    /// Without a limit the apps fill the window only at times, so the connection counts as app-limited. With the limit it does
+    /// not, but the limit is not the bandwidth of the path: BBR must stay in Startup, for the time after an undo of the limit
+    /// (Ombra patch P59).
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[test]
+    fn the_limit_by_delay_does_not_end_startup() {
+        const PACKET: u64 = 1200;
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        bbr.delay_cap = DelayCap::with_limit(200 * PACKET);
+        for ms in 0..2_000u64 {
+            let now = start + Duration::from_millis(ms);
+            bbr.on_sent(now, 10 * PACKET, (ms + 1) * 10);
+            if let Some(acked) = ms.checked_sub(20) {
+                let sent = start + Duration::from_millis(acked);
+                for _ in 0..10 {
+                    bbr.max_bandwidth.on_ack(now, sent, PACKET, bbr.round_count, false);
+                }
+                bbr.acked_bytes += 10 * PACKET;
+                bbr.min_rtt = Duration::from_millis(20);
+                bbr.on_end_acks(now, 200 * PACKET, false, Some((acked + 1) * 10));
+            }
+            if bbr.delay_cap.window().is_none() {
+                break;
+            }
+        }
+        assert!(bbr.round_count > 20, "{}", bbr.round_count);
+        assert!(bbr.mode == Mode::Startup && !bbr.is_at_full_bandwidth);
+    }
+
+    /// The RTT grows at the same rate, so the window must go below the bytes in flight, to see if the queue is ours (Ombra
+    /// patch P59). The window of quinn stayed far above them.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[test]
+    fn a_queue_of_our_own_packets_limits_the_window() {
+        const PACKET: u64 = 1200;
+        // Ten packets each millisecond, with one ACK frame for them.
+        const PER_MS: u64 = 10;
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let mut acked = 0;
+        for ms in 0..3_000 {
+            let now = start + Duration::from_millis(ms);
+            bbr.on_sent(now, PER_MS * PACKET, (ms + 1) * PER_MS);
+            // The queue comes in the second second, one millisecond more for each 13 ms.
+            let rtt = 20 + (ms.saturating_sub(1_000) / 13).min(80);
+            while acked + rtt <= ms {
+                let sent = start + Duration::from_millis(acked);
+                for _ in 0..PER_MS {
+                    bbr.max_bandwidth.on_ack(now, sent, PACKET, bbr.round_count, false);
+                    bbr.delay_cap.on_ack(now, sent);
+                }
+                bbr.acked_bytes += PER_MS * PACKET;
+                bbr.min_rtt = Duration::from_millis(20);
+                acked += 1;
+                bbr.on_end_acks(now, (ms + 1 - acked) * PER_MS * PACKET, false, Some(acked * PER_MS));
+            }
+            if let Some(limit) = bbr.delay_cap.window() {
+                assert!(limit < rtt * PER_MS * PACKET, "{limit}");
+                assert_eq!(bbr.window(), limit);
+                // The recovery window after a random loss does not count any more.
+                (bbr.mode, bbr.recovery_state, bbr.recovery_window) = (Mode::ProbeBw, RecoveryState::Growth, PACKET);
+                assert_eq!(bbr.window(), limit);
+                return;
+            }
+        }
+        panic!("no limit");
     }
 }

@@ -446,6 +446,15 @@ impl ClientStateHandle {
         self.change(|inner| inner.os_network_config_refresh = inner.os_network_config_refresh.wrapping_add(1))
     }
 
+    /// The next API request makes a new connection (Ombra patch P54). The API client keeps a connection for 90 s after its
+    /// last request. When the leak lock of Ombra Mac starts, it flushes the states of the packet filter, and the filter
+    /// then refuses each TCP packet of a connection from before. So the first API request of a connect failed on such a
+    /// connection, and the next try came only after the debounce of 1 s: 3 of 5 connects took 1.6 s and not 0.6 s
+    /// (system log, 2026-12-25). A request that runs keeps the old client.
+    pub fn forget_api_connections(&self) {
+        self.change(|inner| inner.cached_api_client = None)
+    }
+
     /// Connects on the current network do without the MTU floor until the network interface changes.
     pub fn set_mtu_floor_failed(&self) {
         self.change(|inner| inner.mtu_floor_failed = true)
@@ -1426,6 +1435,45 @@ mod tests {
         assert!(client_state.borrow().mtu_floor_failed, "the same network with another hint");
         client_state.set_network_interface(Some(lo0(2, Some(1500))));
         assert!(!client_state.borrow().mtu_floor_failed, "another network");
+    }
+
+    /// Ombra patch P54: an API whose connections die after their first request, as after a flush of the packet filter. A
+    /// request on such a connection fails; after `forget_api_connections` it goes on a new one.
+    #[tokio::test]
+    async fn a_request_after_forget_api_connections_uses_a_new_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = obscuravpn_api::reexports::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]";
+                    stream.write_all(answer).await.unwrap();
+                    // The next request gets a reset.
+                    let _ = stream.read_u8().await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client_state = client_state(dir.path());
+        let account = AccountId::from_string_unchecked("test-account".into());
+        client_state
+            .set_account_id(Some((account, Some(AuthToken::from("token".to_owned())))))
+            .unwrap();
+        client_state.change_config(|config| config.api_url = Some(url));
+        let request = || client_state.maybe_update_relays(Duration::ZERO);
+
+        request().await.unwrap();
+        assert!(request().await.is_err(), "the test server did not reset the connection in use");
+        request().await.unwrap();
+        client_state.forget_api_connections();
+        request().await.unwrap();
+        assert!(client_state.borrow().config().cached_auth_token.is_some());
     }
 
     #[test]

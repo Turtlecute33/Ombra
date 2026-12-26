@@ -30,13 +30,14 @@ use strum::Display;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant, sleep, sleep_until, timeout};
 use tokio::{io, select, spawn};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use uuid::Uuid;
 
+use crate::MAC_CLIENT;
 use crate::bytes_arena::BytesArena;
 use crate::datagram_coalescer::DatagramCoalescer;
 use crate::int_helper::usize_into_u64;
@@ -55,6 +56,8 @@ use crate::wg_control_message_header::{WgControlMessageHeader, WgMessageDirectio
 /// other copies stayed unanswered and the connect failed (Ombra patch P44, review 2026-11-30 F4).
 const WG_FIRST_HANDSHAKE: FirstHandshake = FirstHandshake { sends: 25, sends_per_initiation: 10 };
 const WG_FIRST_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long the same initiation goes out again after a wake, before a new one (Ombra patch P55).
+const WG_INITIATION_COPIES: Duration = Duration::from_secs(1);
 /// Speed mode (Ombra patch P5): 5 s without an answer from the exit, then the connect fails with `udpHandshakeFailed`.
 /// The exit drops copies of an initiation that it already answered (replay protection), so after a lost response only
 /// a new initiation helps: one each second. The copies in between cover what the relay drops while it sets up the port
@@ -231,6 +234,8 @@ pub struct QuicWgConn {
     traffic_stats: AtomicTrafficStats,
     client_public_key: PublicKey,
     exit_public_key: PublicKey,
+    /// A wake or a move sent a probe: `forward_to` polls the liveness check at once, for the time of the next probe.
+    liveness_restarted: Notify,
     _tcp_tls_sender_abort: Option<AbortOnDrop>,
     _quic_control_stream: Option<(quinn::SendStream, quinn::RecvStream)>,
     /// Keep this field last: fields drop in order, so it drops after the data path stopped (Ombra patch P5).
@@ -255,6 +260,8 @@ struct WgState {
     next_liveness_poll: WakeInstant,
     tick_stats: TickStats,
     wg: Tunn,
+    /// The last handshake initiation and when it was made, for the copies after a wake (Ombra patch P55).
+    last_initiation: Option<(WakeInstant, Bytes)>,
     liveness_checker: LivenessChecker,
     fragmenter: WgMessageFragmenter,
     /// `None` in Speed mode: plain WireGuard over UDP has no fragments (Ombra patch P5). There a received datagram is
@@ -263,6 +270,42 @@ struct WgState {
 }
 
 impl WgState {
+    /// While the first probes after a wake or a move have no answer, and WireGuard has no session: the handshake
+    /// initiation again (Ombra patch P55). After a sleep of more than 3 minutes the first initiation goes out at the wake,
+    /// when the Wi-Fi of a Mac does not work yet, and WireGuard sends the next one only after 5 s. The liveness check ended
+    /// the tunnel before that. Only on macOS, where the check after a wake sends more than two probes.
+    ///
+    /// As in the first handshake (P44), copies go out for 1 s and then a new initiation. WireGuard takes a response only to
+    /// its last two initiations, so with a new one each time no response came in time on a path of more than 500 ms. An
+    /// exit that has answered ignores a copy.
+    fn repeat_handshake_after_wake(&mut self, wg_messages: &mut WgMessages) {
+        let repeats = MAC_CLIENT && self.liveness_checker.is_waking();
+        if !repeats || self.wg.time_since_last_handshake().is_some() {
+            return;
+        }
+        if let Some((made_at, initiation)) = &self.last_initiation
+            && WakeInstant::now().saturating_duration_since(*made_at) < WG_INITIATION_COPIES
+        {
+            wg_messages.push(initiation.clone());
+            return;
+        }
+        if let TunnResult::WriteToNetwork(wg_message) = self.wg.format_handshake_initiation(&mut self.buffer, true) {
+            if let Some(header) = WgControlMessageHeader::parse(wg_message) {
+                header.log(WgMessageDirection::Sent);
+            }
+            let wg_message = Bytes::copy_from_slice(wg_message);
+            self.keep_initiation(&wg_message);
+            wg_messages.push(wg_message);
+        }
+    }
+
+    fn keep_initiation(&mut self, wg_message: &[u8]) {
+        if let Some(WgControlMessageHeader::HandshakeInitiation { .. }) = WgControlMessageHeader::parse(wg_message) {
+            // A copy: the message can be a slice of an arena chunk, which it would keep alive.
+            self.last_initiation = Some((WakeInstant::now(), Bytes::copy_from_slice(wg_message)));
+        }
+    }
+
     /// Runs the WireGuard timers now when they are overdue, and adds their messages to `wg_messages` (Ombra patch
     /// P47). The 1 Hz tick is a tokio timer, which stops while the phone sleeps, and WireGuard removes an expired
     /// session only in its timers. So after a sleep of more than 3 minutes, the packets and the wake probe that were
@@ -282,7 +325,9 @@ impl WgState {
                     if let Some(header) = WgControlMessageHeader::parse(wg_message) {
                         header.log(WgMessageDirection::Sent);
                     }
-                    wg_messages.push(Bytes::copy_from_slice(wg_message));
+                    let wg_message = Bytes::copy_from_slice(wg_message);
+                    self.keep_initiation(&wg_message);
+                    wg_messages.push(wg_message);
                 }
                 // Also `ConnectionExpired` after 9 minutes without a handshake: the next packet starts one.
                 TunnResult::Err(error) => {
@@ -320,6 +365,7 @@ impl WgState {
             }
         };
         let wg_message = self.tx_arena.take(wg_message_len);
+        self.keep_initiation(&wg_message);
         self.tick_stats.wg_tx_count += 1;
         let (first, second) = match max_wg_message_size {
             Some(max_size) => self.fragmenter.fragment(wg_message, max_size),
@@ -382,6 +428,20 @@ impl QuicWgConnPacketSender {
     pub fn send<'a>(&self, packets: impl Iterator<Item = &'a [u8]>) {
         if let Some(conn) = self.0.upgrade() {
             conn.send(packets)
+        }
+    }
+
+    /// How many bytes of packets the tunnel takes now without a long queue of its own (Ombra patch P60). 0: the queue
+    /// is full. A caller that can leave its packets where they are, as in the kernel queue of a macOS `utun`, asks this
+    /// before it reads them. There each flow has its own queue, a quiet flow goes first, and TCP slows down. In the queue of
+    /// quinn, all packets wait in one line, and the oldest ones are dropped when it is full.
+    ///
+    /// It never waits, so the caller can look again with another tunnel. `usize::MAX` without a tunnel (`send` then
+    /// drops the packets) and in the modes that have no limit here.
+    pub fn room(&self) -> usize {
+        match self.0.upgrade().as_deref().map(|conn| &conn.wg_sender) {
+            Some(WgSender::Quic { conn, .. }) => conn.send_room(),
+            Some(WgSender::TcpTls { .. } | WgSender::Udp { .. }) | None => usize::MAX,
         }
     }
 }
@@ -468,6 +528,7 @@ impl QuicWgConn {
         let now = Instant::now();
         let wg_state = Mutex::new(WgState {
             wg,
+            last_initiation: None,
             buffer: vec![0u8; usize::from(u16::MAX)],
             tx_arena: BytesArena::default(),
             rx_arena: BytesArena::default(),
@@ -488,6 +549,7 @@ impl QuicWgConn {
             traffic_stats: AtomicTrafficStats::new(now),
             client_public_key,
             exit_public_key,
+            liveness_restarted: Notify::new(),
             _tcp_tls_sender_abort: tcp_tls_sender_abort,
             _quic_control_stream: quic_control_stream,
             _close_guard: None,
@@ -672,6 +734,9 @@ impl QuicWgConn {
                     wg_state.encapsulate(&[], max_wg_message_size, &mut wg_messages);
                 }
                 wg_state.encapsulate(&probe, max_wg_message_size, &mut wg_messages);
+                if MAC_CLIENT {
+                    self.liveness_restarted.notify_one();
+                }
             }
         }
         self.wg_sender.send_wg_messages(wg_messages, max_wg_message_size);
@@ -716,6 +781,8 @@ impl QuicWgConn {
         let wg_timer = sleep_until(first_wg_tick);
         let liveness_timer = sleep(first_liveness_poll.remaining());
         tokio::pin!(wg_timer, liveness_timer);
+        let liveness_restarted = self.liveness_restarted.notified();
+        tokio::pin!(liveness_restarted);
         let mut raw_batch = Vec::with_capacity(RX_BATCH_SIZE);
         let mut out_batch = Vec::with_capacity(RX_BATCH_SIZE);
         loop {
@@ -740,6 +807,10 @@ impl QuicWgConn {
                     got_pong
                 }
                 _ = &mut liveness_timer => true,
+                () = &mut liveness_restarted => {
+                    liveness_restarted.set(self.liveness_restarted.notified());
+                    true
+                }
             };
             if poll_liveness {
                 match self.poll_liveness() {
@@ -783,7 +854,10 @@ impl QuicWgConn {
                     crate::liveness::LivenessCheckerPoll::Dead => break Err(QuicWgReceiveError::TunnelDead),
                     crate::liveness::LivenessCheckerPoll::LargeProbesLost => break Err(QuicWgReceiveError::LargePacketsLost),
                     crate::liveness::LivenessCheckerPoll::AliveUntil(pending_until) => break Ok(pending_until),
-                    crate::liveness::LivenessCheckerPoll::SendPacket(probe) => wg_state.encapsulate(&probe, max_wg_message_size, &mut wg_messages),
+                    crate::liveness::LivenessCheckerPoll::SendPacket(probe) => {
+                        wg_state.repeat_handshake_after_wake(&mut wg_messages);
+                        wg_state.encapsulate(&probe, max_wg_message_size, &mut wg_messages);
+                    }
                 }
             };
             if let Ok(pending_until) = poll {
@@ -1905,17 +1979,24 @@ mod tests {
         assert!(receiver.receive_wg_message().await.is_err());
     }
 
-    /// A congestion controller with a fixed window.
+    /// A congestion controller with a fixed window. It keeps the number of bytes that quinn tells it (patch Q4).
     #[derive(Clone, Debug)]
-    struct FixedWindow(u64);
+    struct FixedWindow {
+        window: u64,
+        received: Arc<AtomicU64>,
+    }
 
     impl quinn::congestion::Controller for FixedWindow {
+        fn on_received(&mut self, total_bytes: u64) {
+            self.received.store(total_bytes, Ordering::Relaxed);
+        }
+
         fn on_congestion_event(&mut self, _now: std::time::Instant, _sent: std::time::Instant, _is_persistent_congestion: bool, _lost_bytes: u64) {}
 
         fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
         fn window(&self) -> u64 {
-            self.0
+            self.window
         }
 
         fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
@@ -1923,7 +2004,7 @@ mod tests {
         }
 
         fn initial_window(&self) -> u64 {
-            self.0
+            self.window
         }
 
         fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -1943,18 +2024,19 @@ mod tests {
         server: &crate::test_relay::BurstServer,
         addr: SocketAddr,
         window_packets: u64,
-    ) -> (quinn::Endpoint, quinn::Connection) {
+    ) -> (quinn::Endpoint, quinn::Connection, Arc<AtomicU64>) {
         let mut transport_config = quinn::TransportConfig::default();
         QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false }.apply_to(&mut transport_config);
         let window = window_packets * u64::from(DEFAULT_UDP_PAYLOAD_SIZE);
-        transport_config.congestion_controller_factory(Arc::new(FixedWindow(window)));
+        let received = Arc::new(AtomicU64::new(0));
+        transport_config.congestion_controller_factory(Arc::new(FixedWindow { window, received: received.clone() }));
         let mut crypto = QuicWgConnHandshaking::rustls_config(server.cert.clone()).unwrap();
         crypto.alpn_protocols = vec![b"h3".to_vec()];
         let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
         config.transport_config(Arc::new(transport_config));
         let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap().endpoint;
         let conn = endpoint.connect_with(config, addr, DEFAULT_RELAY_SNI).unwrap().await.unwrap();
-        (endpoint, conn)
+        (endpoint, conn, received)
     }
 
     /// quinn-proto patch Q1 (`rust/quinn-proto`). With padding, quinn pads the packets that hold only an ACK. It counted
@@ -1967,7 +2049,7 @@ mod tests {
     #[tokio::test]
     async fn with_padding_the_acks_of_a_download_do_not_fill_the_congestion_window() {
         let server = crate::test_relay::BurstServer::spawn();
-        let (_endpoint, conn) = connect_with_fixed_window(&server, server.addr, 2).await;
+        let (_endpoint, conn, _) = connect_with_fixed_window(&server, server.addr, 2).await;
 
         // One request, 100 full-size answers: the download of an app that sends nothing in that time.
         conn.send_datagram(Bytes::from_static(&[b'B', 0, 100])).unwrap();
@@ -1990,7 +2072,7 @@ mod tests {
     async fn after_a_dead_path_a_move_to_a_new_socket_sends_at_once() {
         let server = crate::test_relay::BurstServer::spawn();
         let (path, open) = LossyPath::with_switch(server.addr);
-        let (endpoint, conn) = connect_with_fixed_window(&server, path.addr, 4).await;
+        let (endpoint, conn, _) = connect_with_fixed_window(&server, path.addr, 4).await;
         conn.send_datagram(Bytes::from_static(b"first")).unwrap();
         timeout(Duration::from_secs(5), conn.read_datagram()).await.unwrap().unwrap();
 
@@ -2009,6 +2091,99 @@ mod tests {
         timeout(Duration::from_millis(300), echo)
             .await
             .expect("the first packet on the new socket waited for a probe timeout");
+    }
+
+    async fn wait_for_room(sender: &QuicWgConnPacketSender) {
+        let room = async {
+            while sender.room() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), room).await.expect("the send queue stayed full");
+    }
+
+    /// Ombra patch P60: 500 full-size packets are more than two times the send queue. Without the room, quinn dropped
+    /// most of them.
+    #[tokio::test]
+    async fn a_sender_that_waits_for_room_loses_no_packet() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = Arc::new(connect(&relay, relay.addr, tuning).await);
+        let sender = QuicWgConnPacketSender::new(Some(&conn));
+        let packet = echo_request(0, usize::from(TUNNEL_MTU));
+        let bytes = 500 * usize_into_u64(packet.len());
+        let before = relay.exit_rx_bytes.load(Ordering::Relaxed);
+        for _ in 0..500 {
+            wait_for_room(&sender).await;
+            sender.send(once(packet.as_slice()));
+        }
+        let all = async {
+            while relay.exit_rx_bytes.load(Ordering::Relaxed) < before + bytes {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), all).await.expect("a packet was lost");
+    }
+
+    /// Ombra patch P60: a dead path fills the window and then the queue, and the reader waits. The messages of the tunnel
+    /// itself do not wait, and the end of the tunnel ends the wait.
+    #[tokio::test]
+    async fn a_full_send_queue_has_no_room_until_the_path_or_the_tunnel_changes() {
+        let relay = TestRelay::spawn();
+        let (path, open) = LossyPath::with_switch(relay.addr);
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = Arc::new(connect(&relay, path.addr, tuning).await);
+        let sender = QuicWgConnPacketSender::new(Some(&conn));
+        let packet = echo_request(0, usize::from(TUNNEL_MTU));
+        let fill = async || {
+            open.store(false, Ordering::Relaxed);
+            let mut sent = 0;
+            for _ in 0..50 {
+                while sender.room() > 0 {
+                    // Much more than the window and the queue: without a limit, the test must fail and not run on.
+                    assert!(sent < 5000, "the queue has no limit");
+                    sender.send(once(packet.as_slice()));
+                    sent += 1;
+                }
+                sleep(Duration::from_millis(20)).await;
+                if sender.room() == 0 {
+                    return;
+                }
+            }
+            panic!("the queue did not get full");
+        };
+        fill().await;
+        let WgSender::Quic { conn: quic, .. } = &conn.wg_sender else {
+            panic!("no QUIC")
+        };
+        let space = quic.datagram_send_buffer_space();
+        conn.send_wake_probe(true);
+        assert!(quic.datagram_send_buffer_space() < space, "the liveness probe waited");
+
+        open.store(true, Ordering::Relaxed);
+        wait_for_room(&sender).await;
+
+        fill().await;
+        quic.close(0u32.into(), &[]);
+        assert_eq!(sender.room(), usize::MAX);
+        drop(conn);
+        assert_eq!(sender.room(), usize::MAX);
+    }
+
+    /// quinn-proto patch Q4: the limit of the window by delay needs to know that a download runs (Ombra patch P59).
+    #[tokio::test]
+    async fn the_congestion_controller_gets_the_number_of_received_bytes() {
+        let server = crate::test_relay::BurstServer::spawn();
+        let (_endpoint, conn, received) = connect_with_fixed_window(&server, server.addr, 100).await;
+        conn.send_datagram(Bytes::from_static(&[b'B', 0, 100])).unwrap();
+        for _ in 0..100 {
+            timeout(Duration::from_secs(5), conn.read_datagram()).await.unwrap().unwrap();
+        }
+        // The echo comes with the ACK of its request.
+        conn.send_datagram(Bytes::from_static(b"echo")).unwrap();
+        timeout(Duration::from_secs(5), conn.read_datagram()).await.unwrap().unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert!(received.load(Ordering::Relaxed) > 100 * 1200);
     }
 
     /// Ombra patch P47: after a sleep the 1 Hz tick is late, so each path that uses the WireGuard session runs the
@@ -2061,6 +2236,71 @@ mod tests {
             1,
             "the keepalive did not go out"
         );
+    }
+
+    /// Ombra patch P55: a sleep longer than the life of the WireGuard session, and Wi-Fi that comes back some hundred
+    /// milliseconds after the wake. The first handshake initiation is lost, and WireGuard sends the next one only after
+    /// 5 s, so the liveness check ended the tunnel after 2 s, also when the relay still had the connection.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[tokio::test]
+    async fn a_tunnel_lives_when_the_network_comes_back_after_the_wake() {
+        for dead_ms in [100, 900] {
+            let relay = TestRelay::spawn();
+            let (path, open) = LossyPath::with_switch(relay.addr);
+            let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+            let conn = Arc::new(connect(&relay, path.addr, tuning).await);
+            let (packets, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let receiver = conn.clone();
+            let mut tunnel = tokio::spawn(async move { receiver.forward_to(|batch| batch.drain(..).for_each(|p| drop(packets.send(p)))).await });
+            sleep(Duration::from_millis(300)).await;
+
+            // As after the sleep: no session, and no packet from the exit for a long time.
+            {
+                let mut wg_state = conn.wg_state.lock().unwrap();
+                wg_state.wg = Tunn::new(relay.client_secret_key(), relay.exit_public_key, None, None, random(), None).unwrap();
+                wg_state.liveness_checker = LivenessChecker::new(LIVENESS_MTU, None, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP);
+            }
+            open.store(false, Ordering::Relaxed);
+            conn.wake();
+            // An app sends as soon as the Mac is awake.
+            conn.send(once(echo_request(1, 100).as_slice()));
+            sleep(Duration::from_millis(dead_ms)).await;
+            open.store(true, Ordering::Relaxed);
+            let opened = Instant::now();
+            tokio::select! {
+                error = &mut tunnel => panic!("the network came after {dead_ms} ms, and the tunnel ended {:?} later: {error:?}", opened.elapsed()),
+                Some(_) = received.recv() => {}
+            }
+            let elapsed = opened.elapsed();
+            assert!(elapsed < Duration::from_millis(600), "{dead_ms} ms: {elapsed:?}");
+            tunnel.abort();
+        }
+    }
+
+    /// The same after a move to a slow network: each answer needs longer than two probes.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[tokio::test]
+    async fn a_tunnel_without_a_session_lives_after_a_move_to_a_slow_network() {
+        let relay = TestRelay::spawn();
+        let path = crate::lab::ShapedPath::with_rtt(relay.addr, 10);
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = Arc::new(connect(&relay, path.addr, tuning).await);
+        let (packets, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = conn.clone();
+        let mut tunnel = tokio::spawn(async move { receiver.forward_to(|batch| batch.drain(..).for_each(|p| drop(packets.send(p)))).await });
+        {
+            let mut wg_state = conn.wg_state.lock().unwrap();
+            wg_state.wg = Tunn::new(relay.client_secret_key(), relay.exit_public_key, None, None, random(), None).unwrap();
+            wg_state.last_initiation = None;
+        }
+        path.set_rtt(700);
+        conn.send_wake_probe(true);
+        conn.send(once(echo_request(1, 100).as_slice()));
+        tokio::select! {
+            error = &mut tunnel => panic!("the tunnel ended: {error:?}"),
+            answer = timeout(Duration::from_secs(4), received.recv()) => assert!(matches!(answer, Ok(Some(_))), "no answer"),
+        }
+        tunnel.abort();
     }
 
     /// Ombra patch P48: WireGuard never sees an empty message. neptun would take it as the order to send a packet
@@ -2288,8 +2528,8 @@ mod tests {
         let packet = udp_packet(100);
         sleep(Duration::from_millis(20)).await;
         let before = quic.stats().udp_tx;
-        // Separate TUN reads within 2 ms, like inner TCP ACKs during a download, while the quinn driver runs on the
-        // other worker. No sleep between them: on a busy machine a sleep can take longer than the 2 ms.
+        // Separate TUN reads within 2 ms (macOS: 0.5 ms on this short path), like inner TCP ACKs during a download, while
+        // the quinn driver runs on the other worker. No sleep between them: on a busy machine a sleep can take longer.
         for _ in 0..5 {
             conn.send(once(packet.as_slice()));
         }

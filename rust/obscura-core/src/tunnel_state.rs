@@ -12,9 +12,10 @@ use tokio::sync::watch::{Receiver, Sender, channel};
 use tokio::time::{Instant, sleep, sleep_until};
 use uuid::Uuid;
 
+use crate::MAC_CLIENT;
 use crate::client_state::ClientStateHandle;
 use crate::config::{LocalNetworkAccess, TailscaleBypass, WireGuardBypass};
-use crate::errors::{ErrorAt, TunnelConnectError};
+use crate::errors::{ErrorAt, RelaySelectionError, TunnelConnectError};
 use crate::exit_selection::ExitSelectionState;
 use crate::handover::Handover;
 use crate::hosting;
@@ -206,6 +207,8 @@ impl TunnelState {
         let mut udp_handshake_failures = 0;
         // Other failed connects in a row (Ombra patch P9), and tunnels that broke soon after the connect (P19).
         let mut connect_failures = 0;
+        // The longest wait before the next connect (Ombra patch P57).
+        let mut max_retry_delay = MAX_RETRY_DELAY;
         // The wait after the last connect failed with an account error (Ombra patch P36).
         let mut account_error_wait: Option<Duration> = None;
         // Dummy TUNs in a row that the OS refused (Ombra patch P31).
@@ -338,6 +341,11 @@ impl TunnelState {
                     let _ = local_network_access;
                     #[cfg(not(target_os = "linux"))]
                     let _ = (tailscale_bypass, wireguard_bypass);
+                    // A live tunnel whose TUN did not change, after a move to another network (Ombra patch P56). The OS has this
+                    // config with this connection already. On macOS the call waits for the daemon, which checks its lock and
+                    // its routes after a network change (about 0.1 s), and nothing reads the tunnel in this time.
+                    let os_has_config =
+                        MAC_CLIENT && tunnel_state.borrow().is_connected() && tun_set_for.as_ref() == Some(&tun_target(&target_state));
                     let cf: ControlFlow<(), Connected> = if let Some(connected) = tunnel_state.borrow().get_connected() {
                         // Already connected, continue with next steps
                         ControlFlow::Continue(connected)
@@ -380,7 +388,7 @@ impl TunnelState {
                             tun_set_for = Some(tun_target(&target_state));
                             // The wait after failed connects in a row (Ombra patch P9). A change of the target state
                             // ends it and starts over.
-                            let retry_delay = account_error_wait.unwrap_or_else(|| connect_retry_delay(connect_failures));
+                            let retry_delay = account_error_wait.unwrap_or_else(|| connect_retry_delay(connect_failures).min(max_retry_delay));
                             if !retry_delay.is_zero() {
                                 tracing::info!(
                                     message_id = "pW3kRf8e",
@@ -411,6 +419,7 @@ impl TunnelState {
                                     tracing::error!(message_id = "OfLfwKhf", ?error, "failed to connect");
                                     let udp_handshake_failed = matches!(error, TunnelConnectError::UdpHandshakeFailed);
                                     account_error_wait = account_error_delay(&error);
+                                    max_retry_delay = max_delay_after(&error);
                                     tunnel_state.send_modify(|tunnel_state| tunnel_state.set_connect_error(error));
                                     if udp_handshake_failed {
                                         // Each attempt makes and deletes an API tunnel, so wait longer after each
@@ -442,6 +451,7 @@ impl TunnelState {
                                     selection_state = ExitSelectionState::default();
                                     udp_handshake_failures = 0;
                                     account_error_wait = None;
+                                    max_retry_delay = MAX_RETRY_DELAY;
                                     connected_at = WakeInstant::now();
                                     ControlFlow::Continue(Connected {
                                         conn: Arc::new(connection.conn),
@@ -470,9 +480,10 @@ impl TunnelState {
                             #[cfg(target_os = "linux")]
                             *wireguard_bypass,
                         );
-                        if let Err(()) = os_impl
-                            .set_os_network_config(os_network_config, QuicWgConnPacketSender::new(Some(&conn)))
-                            .await
+                        if !os_has_config
+                            && let Err(()) = os_impl
+                                .set_os_network_config(os_network_config, QuicWgConnPacketSender::new(Some(&conn)))
+                                .await
                         {
                             tracing::error!(message_id = "t7QzSTGu", tunnel.id =% tunnel_id, "failed to set network config");
                             // A failed connect too (Ombra patch P9): each attempt makes an API tunnel. The tunnel
@@ -668,7 +679,20 @@ async fn retry_wait(delay: Duration) {
 /// change of the target state (also another network), a wake and a success end the wait and start over.
 fn connect_retry_delay(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(5);
-    Duration::from_secs((1u64 << doublings) - 1).min(Duration::from_secs(29))
+    Duration::from_secs((1u64 << doublings) - 1).min(MAX_RETRY_DELAY)
+}
+
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(29);
+
+/// The longest wait after a connect that failed with `error` (Ombra patch P57). macOS: 5 s when no relay answered. Such a
+/// race takes 20 s, and quinn sends nothing in its last 3 s. So when the internet came back behind a router that stayed
+/// on, macOS reported no change, and the relays got no packet for up to 32 s; now for up to 8 s. The long wait saves the
+/// radio of a phone. After another error it stays also on macOS, because such a try can make a tunnel at the API.
+fn max_delay_after(error: &TunnelConnectError) -> Duration {
+    match error {
+        TunnelConnectError::RelaySelection(RelaySelectionError::NoSuccess) if MAC_CLIENT => Duration::from_secs(5),
+        _ => MAX_RETRY_DELAY,
+    }
 }
 
 /// The wait after a connect that the API refused for the account (Ombra patch P36).
@@ -775,6 +799,19 @@ mod tests {
         let delays: Vec<u64> = (1..=8).map(|failures| connect_retry_delay(failures).as_secs()).collect();
         assert_eq!(delays, [0, 1, 3, 7, 15, 29, 29, 29]);
         assert_eq!(connect_retry_delay(u32::MAX), Duration::from_secs(29));
+    }
+
+    /// Ombra patch P57: only a race without an answer has the short wait, and only on macOS.
+    #[test]
+    fn after_a_race_without_an_answer_the_wait_is_short_on_macos() {
+        let delays = |error: TunnelConnectError| -> Vec<u64> {
+            let max = max_delay_after(&error);
+            (1..=6).map(|failures| connect_retry_delay(failures).min(max).as_secs()).collect()
+        };
+        let no_answer = if MAC_CLIENT { [0, 1, 3, 5, 5, 5] } else { [0, 1, 3, 7, 15, 29] };
+        assert_eq!(delays(RelaySelectionError::NoSuccess.into()), no_answer);
+        assert_eq!(delays(RelaySelectionError::NoMatchingRelay.into()), [0, 1, 3, 7, 15, 29]);
+        assert_eq!(delays(TunnelConnectError::SetOsNetworkConfig), [0, 1, 3, 7, 15, 29]);
     }
 
     #[test]
@@ -951,6 +988,36 @@ mod tests {
         assert!(setup.api.deleted_tunnel_ids().is_empty());
     }
 
+    /// Ombra patch P56: a move to another network does not wait for the OS, which has the config already. A change of
+    /// the config still reaches it.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[tokio::test]
+    async fn a_moved_tunnel_does_not_set_the_same_config_again() {
+        let setup = SpeedSetup::new(|relay| relay.udp_addr);
+        let os = Arc::new(RecordingOs::default());
+        let mut tunnel_state = TunnelState::new(setup.client_state.clone(), os.clone());
+        connect_speed_tunnel(&setup, &mut tunnel_state).await;
+        let sets = || os.calls().iter().filter(|call| **call == "set").count();
+        let before = sets();
+
+        for handle in [2, 3] {
+            setup.client_state.set_network_interface(None);
+            sleep(Duration::from_millis(100)).await;
+            setup.client_state.set_network_interface(Some(loopback(handle)));
+            let moved =
+                |state: &TunnelState| matches!(state, TunnelState::Connected { network_interface, .. } if network_interface.network_handle == handle);
+            timeout(Duration::from_secs(5), tunnel_state.wait_for(moved)).await.unwrap().unwrap();
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(sets(), before, "the OS got the same config again");
+
+        setup.client_state.refresh_os_network_config();
+        wait_until("the refresh reaches the OS", || sets() == before + 1).await;
+        setup.client_state.set_use_system_dns(true);
+        wait_until("another config reaches the OS", || sets() == before + 2).await;
+        assert!(tunnel_state.borrow().is_connected());
+    }
+
     /// Ombra patch P50: a short time without a network does not end the tunnel. The next network gets the same
     /// connection and the same API tunnel. The test failed before the patch: the tunnel connected again.
     #[tokio::test]
@@ -1074,7 +1141,7 @@ mod tests {
         .await;
         assert_eq!(setup.api.tunnel_ids("POST").len(), 2);
         // The TUN of the broken tunnel stays while it connects again (VPN-INTEGRATION-1): the real config for the new
-        // network, then the one of the new tunnel. A dummy config between them would make 3.
-        assert_eq!(sets() - sets_before, 2);
+        // network (not on macOS, P56), then the one of the new tunnel. A dummy config between them would make one more.
+        assert_eq!(sets() - sets_before, if MAC_CLIENT { 1 } else { 2 });
     }
 }

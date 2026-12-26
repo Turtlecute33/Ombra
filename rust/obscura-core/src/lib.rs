@@ -1,6 +1,11 @@
 #[macro_use]
 pub mod rate_limited_log;
 
+/// The behaviour that is different on Ombra Mac (Ombra patches P55 to P59): a Mac has a fast uplink most of the time, and it
+/// wakes from sleep in another way than a phone. The feature `phone` turns it off, so that the host tests and the labs can
+/// also run the behaviour of the Android app.
+pub(crate) const MAC_CLIENT: bool = cfg!(all(target_os = "macos", not(feature = "phone")));
+
 pub mod backoff;
 // A copy of quinn's code: it keeps quinn's `as` conversions.
 #[allow(clippy::as_conversions)]

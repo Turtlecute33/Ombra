@@ -1,6 +1,7 @@
 //! QUIC transport settings for the connection to the entry relay (Ombra patch P4, `docs/research/perf-plan.md` section
 //! 2 B). The settings that upstream uses unchanged stay in `QuicWgConnHandshaking::quic_config`.
 
+use crate::int_helper::u16_into_usize;
 use crate::net::RelayEndpoint;
 use crate::quicwg::{DEFAULT_UDP_PAYLOAD_SIZE, IPV4_UDP_OVERHEAD};
 use quinn::{AckFrequencyConfig, ConnectionError, MtuDiscoveryConfig, TransportConfig, TransportErrorCode, VarInt};
@@ -23,6 +24,16 @@ const MTU_DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// quinn's default is 1 MiB, which holds 1.7 s of data on a 5 Mbit/s uplink before the oldest datagram is dropped.
 const DATAGRAM_SEND_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Ombra patch P60: a TUN reader that asks for room (`QuicWgConnPacketSender::room`) keeps this time of data in the
+/// send queue. The timer of the reader has steps of 1 ms and ends up to 2.3 ms later, so with less the queue can get
+/// empty between two looks.
+const SEND_QUEUE_TIME: Duration = Duration::from_millis(4);
+/// 20 full-size messages: what quinn sends each time that its connection task runs.
+const MIN_SEND_QUEUE: usize = 20 * u16_into_usize(DEFAULT_UDP_PAYLOAD_SIZE);
+/// The rest of the buffer stays free for the messages that never wait: handshakes, keepalives and liveness probes. On an
+/// uplink above about 600 Mbit/s this is less than the longest time between two looks of the reader.
+const MAX_SEND_QUEUE: usize = DATAGRAM_SEND_BUFFER_SIZE / 4 * 3;
 
 /// The ACK frequency request (B2): the relay ACKs every 4th ack-eliciting packet, at most 5 ms late, instead of every
 /// 2nd. Fewer ACKs for our uploads means less work for the single quinn driver. quinn sends the request only when the
@@ -152,6 +163,13 @@ impl QuicTuning {
     }
 }
 
+/// The bytes that the path takes in [`SEND_QUEUE_TIME`]. A connection sends at most one congestion window in each
+/// round-trip time.
+fn send_queue_limit(cwnd: u64, rtt: Duration) -> usize {
+    let limit = u128::from(cwnd) * SEND_QUEUE_TIME.as_micros() / rtt.as_micros().max(1);
+    usize::try_from(limit).unwrap_or(usize::MAX).clamp(MIN_SEND_QUEUE, MAX_SEND_QUEUE)
+}
+
 /// Whether new relay connections ask for fewer ACKs (B2). On at start. Off for the rest of the process life once a
 /// connection that asked for it closed with a QUIC transport error, because a relay may not handle the request.
 pub fn ack_frequency_enabled() -> bool {
@@ -215,6 +233,17 @@ impl RelayConnection {
 
     pub fn mtu_choices(&self) -> MtuChoices {
         MtuChoices { floor: self.quic_tuning.mtu == MtuPolicy::Floor, small_udp_payload: self.endpoint.small_udp_payload }
+    }
+
+    /// How many bytes of messages the send queue takes until it holds [`SEND_QUEUE_TIME`] of data (Ombra patch P60). A
+    /// closed connection takes all: it drops them, and nobody must wait for it.
+    pub fn send_room(&self) -> usize {
+        if self.conn.close_reason().is_some() {
+            return usize::MAX;
+        }
+        let path = self.conn.stats().path;
+        let queued = DATAGRAM_SEND_BUFFER_SIZE.saturating_sub(self.conn.datagram_send_buffer_space());
+        send_queue_limit(path.cwnd, path.rtt).saturating_sub(queued)
     }
 
     /// Moves the endpoint, and with it this connection, to `socket` (D1). quinn then uses a new connection ID of the
@@ -307,6 +336,18 @@ mod tests {
         assert_eq!(MtuChoices::for_path(Some(1500), true, false), choices(false, true));
         // Guard 2 found that the path drops full-size packets: no floor, but full-size payloads are allowed.
         assert_eq!(MtuChoices::for_path(Some(1500), false, true), choices(false, false));
+    }
+
+    #[test]
+    fn the_send_queue_holds_4_ms_of_data_between_its_limits() {
+        let limit = |cwnd, rtt_ms| send_queue_limit(cwnd, Duration::from_millis(rtt_ms));
+        // 50 and 300 Mbit/s.
+        assert_eq!(limit(125_000, 20), 27_000);
+        assert_eq!(limit(412_500, 11), 150_000);
+        // A slow path keeps one burst of quinn, a window without a limit never fills the buffer.
+        assert_eq!(limit(50_000, 40), 27_000);
+        assert_eq!(limit(u64::MAX, 1), 196_608);
+        assert_eq!(send_queue_limit(12_000, Duration::ZERO), 196_608);
     }
 
     #[test]
