@@ -401,8 +401,13 @@ pub struct BurstServer {
 
 impl BurstServer {
     pub fn spawn() -> Self {
+        Self::spawn_with(rustls::crypto::ring::default_provider())
+    }
+
+    /// With the key exchange groups of `provider`.
+    pub fn spawn_with(provider: rustls::crypto::CryptoProvider) -> Self {
         let (cert, key) = self_signed_certificate();
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()

@@ -1335,8 +1335,19 @@ impl QuicWgConnHandshaking {
         }
     }
 
+    /// The ciphers and key exchange groups of the relay link, with QUIC and with TCP/TLS. With the feature `relay-pq`
+    /// (Ombra patch P61), the provider of the official client: it offers `X25519MLKEM768` first, and then X25519 for a
+    /// relay without it. A recorded handshake can then not be opened later with a quantum computer. Both providers have
+    /// the same cipher suites in the same order.
+    fn crypto_provider() -> CryptoProvider {
+        match cfg!(feature = "relay-pq") {
+            true => rustls::crypto::aws_lc_rs::default_provider(),
+            false => rustls::crypto::ring::default_provider(),
+        }
+    }
+
     fn rustls_config(relay_cert: CertificateDer<'static>) -> Result<rustls::ClientConfig, anyhow::Error> {
-        let default_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let default_provider = Arc::new(Self::crypto_provider());
         let crypto = rustls::ClientConfig::builder_with_provider(default_provider.clone())
             .with_safe_default_protocol_versions()?
             .dangerous()
@@ -2091,6 +2102,35 @@ mod tests {
         timeout(Duration::from_millis(300), echo)
             .await
             .expect("the first packet on the new socket waited for a probe timeout");
+    }
+
+    /// Whether a client of this build connects to a server that knows only the key exchange group `group`.
+    async fn connects_with_only(group: &'static dyn rustls::crypto::SupportedKxGroup) -> bool {
+        let provider = CryptoProvider { kx_groups: vec![group], ..rustls::crypto::aws_lc_rs::default_provider() };
+        let server = crate::test_relay::BurstServer::spawn_with(provider);
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false };
+        let config = QuicWgConnHandshaking::quic_config(server.cert.clone(), &tuning).unwrap();
+        let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap().endpoint;
+        let connecting = endpoint.connect_with(config, server.addr, DEFAULT_RELAY_SNI).unwrap();
+        timeout(Duration::from_secs(5), connecting).await.expect("no answer").is_ok()
+    }
+
+    /// Ombra patch P61.
+    #[tokio::test]
+    async fn the_relay_handshake_is_post_quantum_only_with_the_feature() {
+        use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+        assert_eq!(connects_with_only(X25519MLKEM768).await, cfg!(feature = "relay-pq"));
+        assert!(connects_with_only(X25519).await, "a relay without the new group");
+    }
+
+    /// Ombra patch P61: another cipher order would make the client look different from the other clients of the relays.
+    #[test]
+    fn both_crypto_providers_offer_the_same_cipher_suites() {
+        let suites = |provider: CryptoProvider| provider.cipher_suites.iter().map(|suite| suite.suite()).collect::<Vec<_>>();
+        assert_eq!(
+            suites(QuicWgConnHandshaking::crypto_provider()),
+            suites(rustls::crypto::ring::default_provider())
+        );
     }
 
     async fn wait_for_room(sender: &QuicWgConnPacketSender) {
