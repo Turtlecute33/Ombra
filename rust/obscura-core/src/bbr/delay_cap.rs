@@ -36,9 +36,12 @@ const MIN_PERIOD: Duration = Duration::from_millis(50);
 /// makes the queue short without a loss of rate.
 const FIRST_HOLD: Duration = Duration::from_secs(2);
 const MAX_HOLD: Duration = Duration::from_secs(16);
-/// Below this rate (4 Mbit/s) the datagram queue (256 KiB) takes longer than the buffers of most paths, and a smaller
-/// window only moves the queue there.
-const MIN_RATE: f64 = 500_000.0;
+/// Below this rate (0.5 Mbit/s) there is no step down: [`MIN_CAP_PACKETS`] are then more than 0.3 s of data, and a
+/// period has only some packets. Before Ombra patch P63 it was 4 Mbit/s, because a smaller window moved the queue into
+/// the datagram queue of quinn (256 KiB, 0.7 s at 3 Mbit/s). The reader of the Mac daemon now keeps that queue short
+/// (P60), and the packets wait in the kernel, where a small flow goes first. Lab (`lab_slow_mac`, 3 Mbit/s, 4 flows,
+/// 2 runs for each side): the ping during an upload is about 133 ms in place of 465 ms, with the same rate.
+const MIN_RATE: f64 = 62_500.0;
 const MIN_CAP_PACKETS: u64 = 16;
 
 #[derive(Clone, Debug)]
@@ -254,12 +257,22 @@ mod tests {
         received: u64,
         /// What the apps send, in bytes per second. `None`: as much as the window takes.
         app_rate: Option<f64>,
+        /// What the apps have in flight at most.
+        offered: u64,
     }
 
     impl Upload {
         fn new() -> Self {
             let now = Instant::now();
-            Self { cap: DelayCap::new(), now, link_free: now, sent: VecDeque::new(), received: 0, app_rate: None }
+            Self {
+                cap: DelayCap::new(),
+                now,
+                link_free: now,
+                sent: VecDeque::new(),
+                received: 0,
+                app_rate: None,
+                offered: OFFERED,
+            }
         }
 
         /// Runs for `time` on a link of `rate` bytes per second with `rtt`, while the connection receives `download`
@@ -284,7 +297,8 @@ mod tests {
                     acked_in_all += acked;
                 }
                 credit += self.app_rate.unwrap_or(f64::INFINITY) * TICK.as_secs_f64();
-                while credit >= PACKET as f64 && PACKET * (self.sent.len() as u64 + 1) <= self.cap.window().unwrap_or(OFFERED).min(OFFERED) {
+                while credit >= PACKET as f64 && PACKET * (self.sent.len() as u64 + 1) <= self.cap.window().unwrap_or(self.offered).min(self.offered)
+                {
                     credit -= PACKET as f64;
                     self.link_free = self.link_free.max(self.now) + Duration::from_secs_f64(PACKET as f64 / rate);
                     longest_queue = longest_queue.max(self.link_free - self.now);
@@ -376,6 +390,20 @@ mod tests {
         upload.run(secs(10), FAST / 8.0, far, 0.0);
         let (used, _) = upload.run(secs(10), FAST / 8.0, far, 0.0);
         assert!(used > 0.9, "{used}");
+    }
+
+    /// Ombra patch P63: 3 Mbit/s and 1 Mbit/s, with apps that fill a buffer of 1 s. Before, a link below 4 Mbit/s got no
+    /// limit, and the queue stayed that long.
+    #[test]
+    fn a_slow_link_gets_a_short_queue_too() {
+        for (rate, rtt, longest) in [(375_000.0, Duration::from_millis(60), 100), (125_000.0, Duration::from_millis(150), 250)] {
+            let mut upload = Upload::new();
+            upload.offered = rate as u64;
+            upload.run(secs(20), rate, rtt, 0.0);
+            let (used, queue) = upload.run(secs(20), rate, rtt, 0.0);
+            assert!(used > 0.95, "{rate}: {used}");
+            assert!(queue < Duration::from_millis(longest), "{rate}: {queue:?}");
+        }
     }
 
     #[test]

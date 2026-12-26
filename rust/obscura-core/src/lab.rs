@@ -9,7 +9,9 @@
 //!
 //! `LAB_REPEATS=n` runs each case n times and prints the median and the range of each number. `LAB_SEED` sets the
 //! random losses and the jitter of the link (the same in each run with the same number). Each run also prints `LAB`
-//! lines that `scripts/lab.zsh compare` reads, to compare two builds.
+//! lines that `scripts/lab.zsh compare` reads, to compare two builds. `LAB_UTUN=1` puts the stand-in for the utun of
+//! macOS (`lab/utun.rs`) between the apps and the tunnel of each scenario, with a reader that waits for room, as in the
+//! Mac daemon.
 
 mod bench;
 mod utun;
@@ -442,7 +444,11 @@ async fn run(name: &str, phases: &[Phase]) {
     run_with(name, STEALTH, phases).await;
 }
 
-async fn run_with(name: &str, opts: Opts, phases: &[Phase]) {
+async fn run_with(name: &str, mut opts: Opts, phases: &[Phase]) {
+    // `LAB_UTUN=1`: each scenario as in the Mac daemon, behind the stand-in for the utun and with backpressure.
+    if opts.utun.is_none() && env_number("LAB_UTUN") == Some(1) {
+        opts.utun = Some(true);
+    }
     let mut runs = Vec::new();
     for run in 0..repeats(1) {
         runs.push(run_once(name, opts, phases, run).await);
@@ -848,6 +854,29 @@ async fn lab_very_slow() {
     .await;
 }
 
+/// Very slow uplinks behind the utun of the Mac, as a hotel network or a phone as the modem: the limit of the window by
+/// delay must keep the ping short there too (Ombra patch P63), also after a move to a slower and longer path and with
+/// jitter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 75 s"]
+async fn lab_slow_mac() {
+    let (slow, slower) = (Link::uplink(3, 60, 500), Link::uplink(1, 150, 1000));
+    run_with(
+        "3 Mbit/s up, RTT 60 ms, then 1 Mbit/s, RTT 150 ms, then 3 Mbit/s with jitter, a ping each 100 ms",
+        Opts { ping_gap: Some(Duration::from_millis(100)), utun: Some(true), ..STEALTH },
+        &[
+            phase("idle", 2, slow, 0, false),
+            phase("4 flows, first 5 s", 5, slow, 4, false),
+            phase("4 flows, next 15 s", 15, slow, 4, true),
+            phase("1 Mbit/s, first 10 s", 10, slower, 4, true),
+            phase("1 Mbit/s, next 15 s", 15, slower, 4, true),
+            phase("3 Mbit/s, first 10 s", 10, slow, 4, true),
+            phase("3 Mbit/s, 30 ms jitter", 15, slow.jitter(30), 4, true),
+        ],
+    )
+    .await;
+}
+
 /// An upload over 2.5 min: WireGuard makes new keys after 2 min, during the upload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "speed lab, about 155 s"]
@@ -993,7 +1022,8 @@ async fn lab_mtu_black_hole() {
 }
 
 /// Where the packets of an upload wait on macOS: in the send queue of quinn, or in the kernel in front of the utun (Ombra
-/// patch P60). `LAB_SECS` is the length of the last phase.
+/// patch P60). `LAB_SECS` is the length of the last phase, `LAB_CASES` a part of the names of the cases that run, and
+/// `LAB_PENDING` a fixed number of packets in the socket of the utun (`lab/utun.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "speed lab, about 2 min"]
 async fn lab_utun() {
@@ -1006,12 +1036,15 @@ async fn lab_utun() {
     ] {
         for flows in [1, 4] {
             for backpressure in [false, true] {
+                let name = format!("{name}, {flows} flows, backpressure {backpressure}");
+                if !name.contains(&std::env::var("LAB_CASES").unwrap_or_default()) {
+                    continue;
+                }
                 let phases = [
                     phase("idle", 1, link, 0, false),
                     phase("first 2 s", 2, link, flows, false),
                     phase("then", secs, link, flows, true),
                 ];
-                let name = format!("{name}, {flows} flows, backpressure {backpressure}");
                 run_with(&name, Opts { utun: Some(backpressure), ..STEALTH }, &phases).await;
             }
         }

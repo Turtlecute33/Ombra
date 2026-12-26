@@ -30,8 +30,12 @@ const DATAGRAM_SEND_BUFFER_SIZE: usize = 256 * 1024;
 /// send queue. The timer of the reader has steps of 1 ms and ends up to 2.3 ms later, so with less the queue can get
 /// empty between two looks.
 const SEND_QUEUE_TIME: Duration = Duration::from_millis(4);
-/// 20 full-size messages: what quinn sends each time that its connection task runs.
-const MIN_SEND_QUEUE: usize = 20 * u16_into_usize(DEFAULT_UDP_PAYLOAD_SIZE);
+/// 4 full-size messages (Ombra patch P63; before: 20, what quinn sends each time that its connection task runs). Below
+/// 54 Mbit/s the 20 were more than [`SEND_QUEUE_TIME`], and all packets wait in this queue in one line: 22 ms at
+/// 10 Mbit/s. The reader looks again after 1 to 3.3 ms, and a path that sends more than 4 messages in that time has a
+/// limit above this one. Lab (`lab_utun`, 10 Mbit/s up, 4 flows, 3 runs): the ping during an upload is about 80 ms in
+/// place of 97 ms, with the same rate, and 3 and 6 messages give the same as 4.
+const MIN_SEND_QUEUE: usize = 4 * u16_into_usize(DEFAULT_UDP_PAYLOAD_SIZE);
 /// The rest of the buffer stays free for the messages that never wait: handshakes, keepalives and liveness probes. On an
 /// uplink above about 600 Mbit/s this is less than the longest time between two looks of the reader.
 const MAX_SEND_QUEUE: usize = DATAGRAM_SEND_BUFFER_SIZE / 4 * 3;
@@ -353,10 +357,10 @@ mod tests {
     fn the_send_queue_holds_4_ms_of_data_between_its_limits() {
         let limit = |cwnd, rtt_ms| send_queue_limit(cwnd, Duration::from_millis(rtt_ms));
         // 50 and 300 Mbit/s.
-        assert_eq!(limit(125_000, 20), 27_000);
+        assert_eq!(limit(125_000, 20), 25_000);
         assert_eq!(limit(412_500, 11), 150_000);
-        // A slow path keeps one burst of quinn, a window without a limit never fills the buffer.
-        assert_eq!(limit(50_000, 40), 27_000);
+        // A slow path (10 Mbit/s) keeps 4 full-size messages, a window without a limit never fills the buffer.
+        assert_eq!(limit(50_000, 40), 5_400);
         assert_eq!(limit(u64::MAX, 1), 196_608);
         assert_eq!(send_queue_limit(12_000, Duration::ZERO), 196_608);
     }

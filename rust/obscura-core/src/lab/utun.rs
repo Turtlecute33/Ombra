@@ -8,6 +8,7 @@
 //! kernel thread needs to move packets into the socket.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;
 
 /// `IFQ_DEF_C_TARGET_DELAY` and `IFQ_DEF_C_UPDATE_INTERVAL` of `pktsched_fq_codel.c`.
@@ -17,8 +18,13 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const STALL_BYTES: usize = 7500;
 /// `IFCQ_DEFAULT_PKT_DROP_LIMIT`: all flows together.
 const LIMIT: usize = 2048;
-/// `UTUN_OPT_MAX_PENDING_PACKETS` and the reads of one batch, as in the Mac daemon (`sys/utun.rs`, `bridge.rs`).
-const MAX_PENDING_PACKETS: usize = 16;
+/// The largest value of `UTUN_OPT_MAX_PENDING_PACKETS` and the reads of one batch, as in the Mac daemon (`sys/utun.rs`,
+/// `bridge.rs`). The daemon makes the value smaller while the tunnel is full (`Pending` in `bridge.rs`): the packets that
+/// the tunnel takes in [`PENDING_TIME`]. `LAB_PENDING=n` gives the fixed value n in its place: 64 is the daemon before
+/// this rule.
+const MAX_PENDING_PACKETS: usize = 64;
+const PENDING_TIME: Duration = Duration::from_millis(2);
+const PENDING_PERIOD: Duration = Duration::from_millis(100);
 const BATCH: usize = 100;
 
 /// One flow in the interface queue.
@@ -43,11 +49,26 @@ struct State {
     socket: VecDeque<Vec<u8>>,
 }
 
-#[derive(Default)]
 pub(super) struct Utun {
     state: Mutex<State>,
     readable: Notify,
     released: Notify,
+    /// How many packets the socket holds.
+    pending: AtomicUsize,
+    by_rate: bool,
+}
+
+impl Default for Utun {
+    fn default() -> Self {
+        let fixed = env_number("LAB_PENDING").map(|pending| pending as usize);
+        Self {
+            state: Mutex::default(),
+            readable: Notify::new(),
+            released: Notify::new(),
+            pending: AtomicUsize::new(fixed.unwrap_or(MAX_PENDING_PACKETS)),
+            by_rate: fixed.is_none(),
+        }
+    }
 }
 
 impl Utun {
@@ -97,9 +118,9 @@ impl Utun {
         self.fill_socket(state, now);
     }
 
-    /// `utun_start`: moves packets into the socket until [`MAX_PENDING_PACKETS`] wait there.
+    /// `utun_start`: moves packets into the socket until as many wait there as the limit permits.
     fn fill_socket(&self, state: &mut State, now: Instant) {
-        while state.socket.len() < MAX_PENDING_PACKETS
+        while state.socket.len() < self.pending.load(Ordering::Relaxed)
             && let Some(index) = state.new.pop_front().or_else(|| state.old.pop_front())
         {
             let flow = &mut state.flows[index];
@@ -151,11 +172,17 @@ impl Utun {
     /// the reader of Android.
     pub(super) async fn forward(self: Arc<Self>, sender: QuicWgConnPacketSender, backpressure: bool) {
         let mut batch = Vec::with_capacity(BATCH);
+        // The period of `Pending`: its start, the packets that the tunnel got in it, and if the tunnel was full in it.
+        let (mut since, mut packets, mut full) = (Instant::now(), 0, false);
         loop {
+            let mut waited = false;
             let mut room = loop {
                 match sender.room() {
                     _ if !backpressure => break usize::MAX,
-                    0 => tokio::time::sleep(Duration::from_millis(1)).await,
+                    0 => {
+                        waited = true;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
                     room => break room,
                 }
             };
@@ -167,6 +194,18 @@ impl Utun {
                 };
                 room = room.saturating_sub(packet.len());
                 batch.push(packet);
+            }
+            let time = since.elapsed();
+            if time > PENDING_PERIOD * 2 {
+                (since, packets, full) = (Instant::now(), 0, false);
+            }
+            packets += batch.len();
+            full |= waited || room == 0;
+            if self.by_rate && (PENDING_PERIOD..=PENDING_PERIOD * 2).contains(&time) {
+                let in_time = (packets as u128 * PENDING_TIME.as_micros()).div_ceil(time.as_micros()) as usize;
+                let pending = in_time.clamp(1, MAX_PENDING_PACKETS);
+                self.pending.store(if full { pending } else { MAX_PENDING_PACKETS }, Ordering::Relaxed);
+                (since, packets, full) = (Instant::now(), 0, false);
             }
             if !batch.is_empty() {
                 sender.send(batch.iter().map(Vec::as_slice));
