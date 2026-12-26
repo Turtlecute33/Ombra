@@ -1480,7 +1480,7 @@ impl Transport {
                 // Ombra patch P7: also without padding.
                 let coalescer = DatagramCoalescer::spawn(quinn::Connection::clone(&conn));
                 return WgTransport {
-                    sender: WgSender::Quic { conn: conn.clone(), coalescer },
+                    sender: WgSender::Quic { conn: conn.clone(), coalescer, _socket_task: conn.connect_socket() },
                     receiver: WgReceiver::Quic(conn),
                     quic_control_stream: Some((send, recv)),
                     tcp_tls_sender_abort: None,
@@ -1511,6 +1511,8 @@ enum WgSender {
         conn: RelayConnection,
         /// Small messages share a packet (Ombra patch P4, E1; without padding P7).
         coalescer: DatagramCoalescer,
+        /// Connects the UDP socket to the relay (Ombra patch P62).
+        _socket_task: Option<AbortOnDrop>,
     },
     TcpTls {
         traffic_state: watch::Sender<WgTrafficState>,
@@ -2102,6 +2104,95 @@ mod tests {
         timeout(Duration::from_millis(300), echo)
             .await
             .expect("the first packet on the new socket waited for a probe timeout");
+    }
+
+    /// The socket of a QUIC tunnel, after it got its peer.
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    async fn connected_socket(conn: &QuicWgConn) -> Arc<crate::relay_socket::RelaySocket> {
+        let WgSender::Quic { conn: quic, .. } = &conn.wg_sender else {
+            panic!("no QUIC")
+        };
+        let connected = async {
+            while quic.socket().peer() != Some(quic.remote_address()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            quic.socket()
+        };
+        timeout(Duration::from_secs(5), connected).await.expect("the socket has no peer")
+    }
+
+    /// Ombra patch P62: the kernel says "queue full" for some of the packets, also in the middle of a transmit and for a
+    /// long time, and never tells the end. Each packet arrives, and none arrives two times.
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    #[tokio::test]
+    async fn a_full_interface_queue_loses_no_packet() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = Arc::new(connect(&relay, relay.addr, tuning).await);
+        let socket = connected_socket(&conn).await;
+        let sender = QuicWgConnPacketSender::new(Some(&conn));
+        let packet = echo_request(0, usize::from(TUNNEL_MTU));
+        let before = relay.exit_rx_bytes.load(Ordering::Relaxed);
+        let quic_before = conn.quic_stats().unwrap().path.lost_packets;
+        for round in 0..100 {
+            // 3 good sends, then a full queue: 1 time, or 20 times, which is about 40 ms.
+            socket.add_faults([None, None, None]);
+            socket.add_faults(vec![Some(libc::ENOBUFS); if round % 50 == 0 { 20 } else { 1 }]);
+            for _ in 0..5 {
+                wait_for_room(&sender).await;
+                sender.send(once(packet.as_slice()));
+            }
+        }
+        let expected = before + 500 * usize_into_u64(packet.len());
+        let all = async {
+            while relay.exit_rx_bytes.load(Ordering::Relaxed) < expected {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), all).await.expect("a packet was lost");
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(relay.exit_rx_bytes.load(Ordering::Relaxed), expected);
+        assert_eq!(conn.quic_stats().unwrap().path.lost_packets, quic_before);
+    }
+
+    /// Ombra patch P62: an error of an ICMP answer, or of a local address that is gone, does not end the connection.
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    #[tokio::test]
+    async fn socket_errors_do_not_end_the_tunnel() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = connect(&relay, relay.addr, tuning).await;
+        let socket = connected_socket(&conn).await;
+        // One error for each packet: the second try of the packet works.
+        socket.add_faults([Some(libc::ECONNREFUSED), None, Some(libc::EHOSTUNREACH), None]);
+        let packets: Vec<Vec<u8>> = (0..10).map(|seq| echo_request(seq, usize::from(TUNNEL_MTU))).collect();
+        assert_eq!(round_trip(&conn, &packets).await, (0..10).collect());
+        // The address is gone for some packets.
+        socket.add_faults(vec![Some(libc::EADDRNOTAVAIL); 8]);
+        conn.send(packets.iter().take(4).map(Vec::as_slice));
+        sleep(Duration::from_millis(100)).await;
+        let _ = timeout(Duration::from_millis(100), async { while conn.receive().await.is_ok() {} }).await;
+        let packets: Vec<Vec<u8>> = (20..30).map(|seq| echo_request(seq, usize::from(TUNNEL_MTU))).collect();
+        assert_eq!(round_trip(&conn, &packets).await, (20..30).collect());
+    }
+
+    /// Ombra patch P62: the new socket of a move has its peer from the start.
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    #[tokio::test]
+    async fn the_socket_of_a_move_is_connected() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = connect(&relay, relay.addr, tuning).await;
+        let before = connected_socket(&conn).await;
+        conn.rebind(&loopback()).await.unwrap();
+        let WgSender::Quic { conn: quic, .. } = &conn.wg_sender else {
+            panic!("no QUIC")
+        };
+        assert!(!Arc::ptr_eq(&before, &quic.socket()));
+        assert_eq!(quic.socket().peer(), Some(relay.addr));
+        let packets: Vec<Vec<u8>> = (0..10).map(|seq| echo_request(seq, usize::from(TUNNEL_MTU))).collect();
+        assert_eq!(round_trip(&conn, &packets).await, (0..10).collect());
+        assert!(stays_alive(&conn).await);
     }
 
     /// Whether a client of this build connects to a server that knows only the key exchange group `group`.

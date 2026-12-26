@@ -465,6 +465,34 @@ mod tests {
         assert!(elapsed < MTU_FLOOR_ANSWER_TIMEOUT);
     }
 
+    /// Ombra patch P62: the socket gets its peer only when the loser of the race told its relay that it stops.
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    #[tokio::test]
+    async fn the_socket_waits_for_the_losers_of_the_race() {
+        let (relays, tuning) = (
+            [TestRelay::spawn(), TestRelay::spawn()],
+            QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false },
+        );
+        let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
+        let start = async |relay: &TestRelay| {
+            QuicWgConnHandshaking::start_quic("test".into(), &endpoint, relay.addr, relay.cert.clone(), DEFAULT_RELAY_SNI, tuning)
+                .await
+                .unwrap()
+        };
+        let (_winner, loser) = (start(&relays[0]).await, start(&relays[1]).await);
+        let _task = endpoint.connect_socket(relays[0].addr);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(endpoint.socket().peer(), None, "the loser still uses the socket");
+        // It waits for the answer of its relay.
+        loser.abandon().await;
+        let connected = async {
+            while endpoint.socket().peer() != Some(relays[0].addr) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), connected).await.expect("the socket has no peer");
+    }
+
     #[tokio::test]
     async fn races_without_the_floor_when_no_relay_answers_in_time() {
         let relay = TestRelay::spawn();

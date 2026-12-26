@@ -167,6 +167,8 @@ ring = "0.17.14"
 phone = []
 # The post-quantum key exchange X25519MLKEM768 for the handshake with the relay (Ombra patch P61). Ombra Mac turns it on.
 relay-pq = []
+# macOS only: the QUIC socket is connected to the relay (Ombra patch P62, src/relay_socket.rs). Less CPU for each packet.
+connected-udp = []
 gui = ["dep:gtk4", "dep:libadwaita", "dep:webkit6"]
 
 # quinn-proto 0.11.19 from crates.io with the Ombra patches Q1.. (rust/UPSTREAM.md, "quinn-proto"). To see the

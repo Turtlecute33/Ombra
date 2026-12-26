@@ -1,14 +1,18 @@
 use crate::positive_u31::PositiveU31;
 use crate::quic_tuning::small_udp_payload;
+#[cfg(all(target_os = "macos", feature = "connected-udp"))]
+use crate::relay_socket::RelaySocket;
+use crate::tokio::AbortOnDrop;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::AsRawFd;
 #[cfg(not(target_os = "windows"))]
 use std::ptr::addr_of_mut;
+use std::sync::Arc;
 #[cfg(not(target_os = "windows"))]
 use std::{mem, ptr};
 
@@ -168,6 +172,72 @@ pub fn interface_mtu(interface: &NetworkInterface) -> anyhow::Result<i32> {
 pub struct RelayEndpoint {
     pub endpoint: quinn::Endpoint,
     pub small_udp_payload: bool,
+    /// The socket that the endpoint uses now (Ombra patch P62).
+    #[cfg(all(target_os = "macos", feature = "connected-udp"))]
+    socket: Arc<std::sync::Mutex<Arc<RelaySocket>>>,
+}
+
+#[cfg(all(target_os = "macos", feature = "connected-udp"))]
+impl RelayEndpoint {
+    fn new(config: quinn::EndpointConfig, udp: std::net::UdpSocket, runtime: Arc<dyn quinn::Runtime>, small_udp_payload: bool) -> io::Result<Self> {
+        let socket = Arc::new(RelaySocket::new(udp)?);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(config, None, socket.clone(), runtime)?;
+        Ok(Self { endpoint, small_udp_payload, socket: Arc::new(std::sync::Mutex::new(socket)) })
+    }
+
+    /// Moves the endpoint to `udp`, connected to `relay`.
+    pub fn rebind(&self, udp: std::net::UdpSocket, relay: SocketAddr) -> io::Result<()> {
+        let socket = Arc::new(RelaySocket::new(udp)?);
+        connect_or_warn(&socket, relay);
+        self.endpoint.rebind_abstract(socket.clone())?;
+        *self.socket.lock().unwrap() = socket;
+        Ok(())
+    }
+
+    /// Connects the socket to `relay`, the winner of the race. The task first waits until the other connections of the race are
+    /// closed: they use the same socket to tell their relays that they stop.
+    pub fn connect_socket(&self, relay: SocketAddr) -> Option<AbortOnDrop> {
+        const LOSERS_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+        let this = self.clone();
+        Some(AbortOnDrop::spawn(async move {
+            while this.endpoint.open_connections() > 1 {
+                tokio::time::sleep(LOSERS_CHECK).await;
+            }
+            let socket = this.socket.lock().unwrap().clone();
+            connect_or_warn(&socket, relay);
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn socket(&self) -> Arc<RelaySocket> {
+        self.socket.lock().unwrap().clone()
+    }
+}
+
+/// Without a peer the socket works too, only with more CPU.
+#[cfg(all(target_os = "macos", feature = "connected-udp"))]
+fn connect_or_warn(socket: &RelaySocket, relay: SocketAddr) {
+    match socket.connect(relay) {
+        Ok(()) => tracing::info!(message_id = "Cq7vNs2D", "the QUIC socket is connected to the relay"),
+        Err(error) => tracing::warn!(message_id = "Lp4xWb9H", ?error, "the QUIC socket has no peer"),
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "connected-udp")))]
+impl RelayEndpoint {
+    fn new(config: quinn::EndpointConfig, udp: std::net::UdpSocket, runtime: Arc<dyn quinn::Runtime>, small_udp_payload: bool) -> io::Result<Self> {
+        Ok(Self { endpoint: quinn::Endpoint::new(config, None, udp, runtime)?, small_udp_payload })
+    }
+
+    /// Moves the endpoint to `udp`.
+    pub fn rebind(&self, udp: std::net::UdpSocket, _relay: SocketAddr) -> io::Result<()> {
+        self.endpoint.rebind(udp)
+    }
+
+    /// Nothing: the socket has no peer.
+    pub fn connect_socket(&self, _relay: SocketAddr) -> Option<AbortOnDrop> {
+        None
+    }
 }
 
 pub fn new_quic(udp: std::net::UdpSocket, mtu: Option<u16>, force_small_mtu: bool) -> anyhow::Result<RelayEndpoint> {
@@ -197,8 +267,7 @@ pub fn new_quic(udp: std::net::UdpSocket, mtu: Option<u16>, force_small_mtu: boo
             .max_udp_payload_size(1200)
             .context("invalid max_udp_payload_size")?;
     }
-    let endpoint = quinn::Endpoint::new(endpoint_config, None, udp, runtime)?;
-    Ok(RelayEndpoint { endpoint, small_udp_payload })
+    Ok(RelayEndpoint::new(endpoint_config, udp, runtime, small_udp_payload)?)
 }
 
 #[cfg(test)]

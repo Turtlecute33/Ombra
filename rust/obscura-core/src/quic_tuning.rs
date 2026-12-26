@@ -4,6 +4,7 @@
 use crate::int_helper::u16_into_usize;
 use crate::net::RelayEndpoint;
 use crate::quicwg::{DEFAULT_UDP_PAYLOAD_SIZE, IPV4_UDP_OVERHEAD};
+use crate::tokio::AbortOnDrop;
 use quinn::{AckFrequencyConfig, ConnectionError, MtuDiscoveryConfig, TransportConfig, TransportErrorCode, VarInt};
 use static_assertions::const_assert;
 use std::ops::Deref;
@@ -249,7 +250,17 @@ impl RelayConnection {
     /// Moves the endpoint, and with it this connection, to `socket` (D1). quinn then uses a new connection ID of the
     /// relay and sends a PING from the new address.
     pub fn rebind(&self, socket: std::net::UdpSocket) -> std::io::Result<()> {
-        self.endpoint.endpoint.rebind(socket)
+        self.endpoint.rebind(socket, self.conn.remote_address())
+    }
+
+    /// Call it when this connection won the relay race (Ombra patch P62).
+    pub fn connect_socket(&self) -> Option<AbortOnDrop> {
+        self.endpoint.connect_socket(self.conn.remote_address())
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "connected-udp"))]
+    pub fn socket(&self) -> std::sync::Arc<crate::relay_socket::RelaySocket> {
+        self.endpoint.socket()
     }
 
     #[cfg(test)]

@@ -27,6 +27,8 @@ pub mod network_config;
 pub mod quic_tuning;
 pub mod quicwg;
 pub mod relay_selection;
+#[cfg(all(target_os = "macos", feature = "connected-udp"))]
+mod relay_socket;
 mod serde_safe;
 pub mod tokio;
 pub mod tunnel_state;
