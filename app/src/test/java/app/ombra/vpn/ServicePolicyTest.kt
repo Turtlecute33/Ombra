@@ -6,6 +6,9 @@ import app.ombra.core.model.VpnStatus
 import app.ombra.vpn.ServicePolicy.Start
 import app.ombra.vpn.ServicePolicy.TileAction
 import app.ombra.vpn.StatusView.Phase
+import kotlinx.coroutines.flow.count
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -44,6 +47,27 @@ class ServicePolicyTest {
         assertEquals(Start.NeedConsent, ServicePolicy.start(OmbraVpnService.ACTION_CONNECT, inForeground = false, wanted = false))
         assertEquals(Start.NeedConsent, ServicePolicy.start(VpnService.SERVICE_INTERFACE, inForeground = false, wanted = true))
         assertEquals(Start.NeedConsent, ServicePolicy.start(null, inForeground = false, wanted = true))
+    }
+
+    @Test
+    fun aConnectOfTheUserWithoutAnAccountStartsNoTunnel() {
+        fun start(action: String?, wanted: Boolean) = ServicePolicy.start(action, inForeground = true, wanted, loggedOut = true)
+        assertEquals(Start.NeedLogin, start(OmbraVpnService.ACTION_CONNECT, wanted = false))
+        assertFalse(ServicePolicy.wantsTunnel(Start.NeedLogin))
+        // Always-on before a login keeps the TUN that blocks all traffic, also after a tap on the shortcut.
+        assertEquals(Start.Connect(useStoredArgs = true), start(VpnService.SERVICE_INTERFACE, wanted = false))
+        assertEquals(Start.Connect(useStoredArgs = true), start(null, wanted = true))
+        assertEquals(Start.Connect(useStoredArgs = false), start(OmbraVpnService.ACTION_CONNECT, wanted = true))
+    }
+
+    @Test
+    fun onlyALoginWhileTheProcessRunsClearsTheAlert() = runTest {
+        val loggedOut = status(VpnStatus.Disconnected)
+        val loggedIn = loggedOut.copy(accountId = "x")
+        // A process that starts with an account keeps the alert that asks for the VPN permission.
+        assertEquals(0, ServicePolicy.logins(flowOf(null, loggedIn, loggedIn.copy(version = "v2"))).count())
+        assertEquals(0, ServicePolicy.logins(flowOf(null, loggedOut)).count())
+        assertEquals(2, ServicePolicy.logins(flowOf(null, loggedOut, loggedIn, loggedIn.copy(version = "v2"), loggedOut, loggedIn)).count())
     }
 
     @Test
@@ -99,5 +123,8 @@ class ServicePolicyTest {
         assertEquals(TileAction.Disconnect, ServicePolicy.tileAction(StatusView(Phase.Failed, canDisconnect = true)))
         // Always-on: the system owns the tunnel.
         assertEquals(TileAction.OpenApp, ServicePolicy.tileAction(StatusView(Phase.Connecting, canDisconnect = false)))
+        // Logged out: the app asks for the login. A tunnel that is up can still be stopped.
+        assertEquals(TileAction.OpenApp, ServicePolicy.tileAction(StatusView(Phase.NotProtected), loggedOut = true))
+        assertEquals(TileAction.Disconnect, ServicePolicy.tileAction(StatusView(Phase.Failed, canDisconnect = true), loggedOut = true))
     }
 }

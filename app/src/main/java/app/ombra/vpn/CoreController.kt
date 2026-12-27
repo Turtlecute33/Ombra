@@ -11,6 +11,7 @@ import app.ombra.core.model.ExitList
 import app.ombra.core.model.ManagerCmdErrorCode
 import app.ombra.core.model.OneRelay
 import app.ombra.core.model.Status
+import app.ombra.core.model.TunnelArgs
 import app.ombra.core.model.VpnStatus
 import app.ombra.ipc.IpcError
 import app.ombra.ipc.Settings
@@ -95,6 +96,20 @@ class CoreController(
     /** Waits for the first push of the settings, also a failed one: a connect after a cold start uses them. */
     suspend fun awaitInitialSettings() = initialSettingsApplied.await()
 
+    /**
+     * Connects; the caller set [vpnWanted] before. [args] null keeps the stored tunnel args. When Rust refuses, it stays
+     * disconnected and nothing is wanted any more. After a timeout Rust can still connect later (see [CoreBridge.raw]):
+     * [vpnWanted] stays on, so that the VPN service lives and can build the TUN.
+     */
+    suspend fun connect(args: TunnelArgs?) {
+        try {
+            core.call(CoreCommands.connect(args))
+        } catch (e: ErrorCodeException) {
+            if (e.errorCode != IpcError.TIMEOUT) vpnWanted.value = false
+            throw e
+        }
+    }
+
     /** Pushes every Rust-side setting. */
     suspend fun applyAllSettings() = settingsMutex.withLock { send(SettingsSync.all(settingsStore.current)) }
 
@@ -167,7 +182,8 @@ class CoreController(
     /**
      * Also disconnects: Rust stops the tunnel when the account goes away. [onLoggedOut] runs as soon as
      * Rust logged out, also when [applyAllSettings] fails after it (SECURITY-2), and also when Rust
-     * logged out in memory but could not save that: the user asked to forget the account (T2).
+     * logged out in memory but could not save that: the user asked to forget the account (T2). After a
+     * timeout it runs too: Rust still logs out later, and nothing tells when.
      */
     suspend fun logout(onLoggedOut: () -> Unit = {}) {
         vpnWanted.value = false
@@ -175,7 +191,7 @@ class CoreController(
             try {
                 core.call(CoreCommands.logout())
             } catch (e: ErrorCodeException) {
-                if (e.errorCode == ManagerCmdErrorCode.ConfigSaveError.wire) onLoggedOut()
+                if (e.errorCode == ManagerCmdErrorCode.ConfigSaveError.wire || e.errorCode == IpcError.TIMEOUT) onLoggedOut()
                 throw e
             }
             onLoggedOut()
@@ -227,12 +243,7 @@ class CoreController(
             // Uses the tunnel args just restored. Without a reset Rust is still active, so this does nothing.
             // A Disconnect during the login (notification, tile, shortcut) cleared vpnWanted: keep it (T3).
             if (reconnect && vpnWanted.value) {
-                try {
-                    core.call(CoreCommands.connect(null))
-                } catch (e: ErrorCodeException) {
-                    Log.w(TAG, "reconnect after login failed: ${e.errorCode}")
-                    vpnWanted.value = false
-                }
+                quietly("reconnect after login") { connect(null) }
             }
         }
         refreshAfterLogin()

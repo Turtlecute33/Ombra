@@ -156,27 +156,28 @@ class NetworkMonitor(private val service: VpnService) {
 
     private fun readLink(linkProperties: LinkProperties): LinkFacts {
         val name = linkProperties.interfaceName
-        val interfaces = name?.let(::interfacesNamed).orEmpty()
-        val base = name?.let(interfaces::get)
-        val clat = name?.let { interfaces[CLAT_INTERFACE_PREFIX + it] }
+        val interfaces = name?.let(::interfacesNamed)
+        val base = interfaces?.get(name)
+        val clat = interfaces?.get(CLAT_INTERFACE_PREFIX + name)
         val baseMtu = base?.let(::mtuOf)?.takeIf { it > 0 } ?: linkProperties.mtu
-        return LinkFacts(
+        val facts = LinkFacts(
             interfaceName = name,
             interfaceIndex = base?.index ?: -1,
             mtu = clatAwareMtu(baseMtu, clat?.let(::mtuOf) ?: 0),
             privateDnsServer = linkProperties.privateDnsServerName,
         )
+        return if (interfaces == null) facts.afterFailedLookup(reported) else facts
     }
 
-    /** One interface enumeration for [name] and its CLAT interface. */
-    private fun interfacesNamed(name: String): Map<String, NetworkInterface> = try {
+    /** One interface enumeration for [name] and its CLAT interface; null when it failed. */
+    private fun interfacesNamed(name: String): Map<String, NetworkInterface>? = try {
         val wanted = setOf(name, CLAT_INTERFACE_PREFIX + name)
         NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
             .filter { it.name in wanted }
             .associateBy { it.name }
     } catch (e: SocketException) {
         Log.w(TAG, "cannot list network interfaces")
-        emptyMap()
+        null
     }
 
     private fun mtuOf(networkInterface: NetworkInterface): Int = try {

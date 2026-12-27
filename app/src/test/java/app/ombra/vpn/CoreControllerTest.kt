@@ -328,6 +328,33 @@ class CoreControllerTest {
     }
 
     @Test
+    fun aTimeoutOfTheReconnectAfterLoginKeepsVpnWanted() = runTest {
+        core.setStatus(VpnStatus.Connecting(TunnelArgs(), connectError = ConnectErrorCode.NotLoggedIn), accountId = null)
+        wanted.value = true
+        val controller = controller()
+        controller.start()
+        runCurrent()
+        core.failures[ManagerCmd.SetTunnelArgs::class] = IpcError.TIMEOUT
+
+        controller.login(number)
+
+        assertTrue(wanted.value)
+    }
+
+    @Test
+    fun aRefusedConnectClearsVpnWantedButATimeoutDoesNot() = runTest {
+        wanted.value = true
+        core.failures[ManagerCmd.SetTunnelArgs::class] = IpcError.TIMEOUT
+        val timeout = assertFailsWith<ErrorCodeException> { controller().connect(null) }
+        assertEquals(IpcError.TIMEOUT, timeout.errorCode)
+        assertTrue(wanted.value, "Rust can still connect, and then the VPN service must be there")
+
+        core.failures[ManagerCmd.SetTunnelArgs::class] = ManagerCmdErrorCode.Other.wire
+        assertFailsWith<ErrorCodeException> { controller().connect(null) }
+        assertFalse(wanted.value)
+    }
+
+    @Test
     fun createAccountLogsInWithANewValidNumber() = runTest {
         val created = controller().createAccount(referral = false)
 
@@ -402,6 +429,18 @@ class CoreControllerTest {
         assertEquals(ManagerCmdErrorCode.ConfigSaveError.wire, error.errorCode)
         assertTrue(forgotten)
         assertEquals(listOf<ManagerCmd>(ManagerCmd.Logout) + allSettingsCommands(), core.sent)
+    }
+
+    @Test
+    fun aLogoutThatTimedOutForgetsTheAccountFiles() = runTest {
+        // Rust still logs out later.
+        core.failures[ManagerCmd.Logout::class] = IpcError.TIMEOUT
+        var forgotten = 0
+
+        val error = assertFailsWith<ErrorCodeException> { controller().logout { forgotten++ } }
+
+        assertEquals(IpcError.TIMEOUT, error.errorCode)
+        assertEquals(1, forgotten)
     }
 
     @Test

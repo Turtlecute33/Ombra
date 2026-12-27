@@ -20,11 +20,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The VPN (foreground, type systemExempted, :vpn process). Started to connect by the UI, the tile,
@@ -72,7 +76,9 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
         // Also when already in the foreground: Android expects the call after each startForegroundService(), and with
         // battery use "Restricted" it ignores a call from the background without an exception.
         if (ServicePolicy.needsForeground(action)) inForeground = enterForeground()
-        if (CoreHost.isReady && !startOrder.isLocked) {
+        // Only a connect of the user asks whether there is an account (see ServicePolicy.start).
+        val needsStatus = action == ACTION_CONNECT
+        if (CoreHost.isReady && !startOrder.isLocked && !(needsStatus && CoreHost.status.value == null)) {
             networkMonitor.start()
             return handleStart(action, startId)
         }
@@ -80,6 +86,8 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
             startOrder.withLock {
                 if (CoreHost.ensureRustReadySuspend()) {
                     networkMonitor.start()
+                    // Rust answers at once. When it does not, the start goes on as if there is an account.
+                    if (needsStatus) withTimeoutOrNull(FIRST_STATUS_WAIT) { CoreHost.status.filterNotNull().first() }
                     handleStart(action, startId)
                 } else {
                     // A Keystore failure at an earlier start may have passed (OMBRA-SEC-004): each start tries again.
@@ -97,11 +105,16 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
     private fun handleStart(action: String?, startId: Int): Int {
         // A system start can mean that always-on or lockdown changed.
         CoreHost.refreshSystemState()
-        when (val start = ServicePolicy.start(action, inForeground, CoreHost.vpnWanted)) {
+        when (val start = ServicePolicy.start(action, inForeground, CoreHost.vpnWanted, CoreHost.isLoggedOut)) {
             is ServicePolicy.Start.Connect -> connect(if (start.useStoredArgs) null else CoreHost.settingsStore.current.tunnelArgs())
             ServicePolicy.Start.Disconnect -> disconnect()
             ServicePolicy.Start.NeedConsent -> {
                 needConsent(startId)
+                return START_NOT_STICKY
+            }
+            ServicePolicy.Start.NeedLogin -> {
+                VpnNotifications.showLoginNeeded(this)
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ServicePolicy.Start.Stop -> {
@@ -202,13 +215,7 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
             // settings and connects again when they come. A Disconnect during this wait wins.
             CoreHost.controller.awaitInitialSettings()
             if (!CoreHost.vpnWanted) return@launchCore
-            try {
-                CoreBridge.call(CoreCommands.connect(args))
-            } catch (e: ErrorCodeException) {
-                // Rust stays disconnected, so the service would wait for nothing.
-                CoreHost.vpnWanted = false
-                throw e
-            }
+            CoreHost.controller.connect(args)
         }
     }
 
@@ -240,6 +247,7 @@ class OmbraVpnService : VpnService(), Callbacks.NetworkConfigHandler {
 
     companion object {
         private const val TAG = "OmbraVpnService"
+        private val FIRST_STATUS_WAIT = 2.seconds
         const val ACTION_CONNECT = "app.ombra.action.CONNECT"
         const val ACTION_DISCONNECT = "app.ombra.action.DISCONNECT"
 

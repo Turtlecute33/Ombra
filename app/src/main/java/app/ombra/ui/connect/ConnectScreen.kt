@@ -52,9 +52,11 @@ import app.ombra.ui.components.LiveStatsCard
 import app.ombra.ui.components.Notice
 import app.ombra.ui.components.NoticeTone
 import app.ombra.ui.components.OmbraMark
+import app.ombra.ui.components.RequestErrorMessage
 import app.ombra.ui.components.RouteCard
 import app.ombra.ui.components.StatusHeader
 import app.ombra.ui.components.StatusTone
+import app.ombra.ui.components.slowStart
 import app.ombra.ui.connectErrorText
 import app.ombra.ui.fixLabel
 import app.ombra.ui.openExternal
@@ -84,6 +86,7 @@ fun ConnectScreen(
     var showDetails by rememberSaveable(state.details != null) { mutableStateOf(false) }
     var explainRotate by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
+    RequestErrorMessage(vm.errorCode, vm::errorShown)
 
     LaunchedEffect(startProblem) { if (startProblem != null) vm.onStartFailed() }
 
@@ -231,6 +234,12 @@ private fun Brand() {
 private fun Header(state: ConnectUiState, lockdown: Boolean) {
     val error = state.error
     when {
+        // :vpn died and does not come back: the same help as at the start of the app.
+        state.phase == ConnectPhase.Loading && slowStart() -> StatusHeader(
+            title = stringResource(R.string.startup_slow),
+            subtitle = stringResource(R.string.startup_slow_detail),
+            tone = StatusTone.Neutral,
+        )
         error?.isFatal == true -> StatusHeader(
             title = stringResource(R.string.status_problem),
             subtitle = stringResource(R.string.status_problem_blocked),

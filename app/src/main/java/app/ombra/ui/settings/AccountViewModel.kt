@@ -7,9 +7,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.ombra.data.CoreRequestException
 import app.ombra.data.CoreSource
+import app.ombra.data.TunnelControl
+import app.ombra.data.refreshAccountUntilActive
 import app.ombra.data.revealAccountNumber
 import app.ombra.ipc.IpcError
 import app.ombra.ipc.Request
+import app.ombra.ui.LINK_NOT_OPENED
+import app.ombra.ui.stopForLink
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -43,8 +48,9 @@ class AccountViewModel(
     var refreshing by mutableStateOf(false)
         private set
 
-    /** The payment page is open in the browser; the account info is refreshed on return. */
+    /** The payment page was open in the browser; the account info is refreshed on return, until that refresh ends. */
     private var paymentOpen = false
+    private var refreshJob: Job? = null
 
     /**
      * The user confirmed the screen lock in this visit (DESIGN §10): one prompt before the first
@@ -68,16 +74,24 @@ class AccountViewModel(
     fun endVisit() {
         hideNumber()
         unlocked = false
+        refreshJob?.cancel()
+        refreshing = false
     }
 
     /**
      * Gets the number for the payment link, then [open]s it. The number goes into the URL fragment:
-     * the browser does not send it, but its history keeps it (the screen says so).
+     * the browser does not send it, but its history keeps it (the screen says so). [stop] is the tunnel
+     * when the user agreed to stop it for the page (see [stopForLink]), else null.
      */
-    fun addTime(open: (String) -> Unit) = launchRequest {
+    fun addTime(stop: TunnelControl? = null, open: (String) -> Unit) = launchRequest {
         val account = requireNumber()
         // As in [reveal]: an answer after the visit ended opens nothing.
         if (!unlocked) return@launchRequest
+        if (stop != null) {
+            core.stopForLink(stop)
+            // The tunnel is off now, so this one is not silent.
+            if (!unlocked) throw CoreRequestException(LINK_NOT_OPENED)
+        }
         paymentOpen = true
         open(account)
     }
@@ -85,22 +99,28 @@ class AccountViewModel(
     /** Call when the screen resumes: after the payment page, the account info may have changed. */
     fun onResumed() {
         if (!paymentOpen) return
-        paymentOpen = false
-        refresh()
+        launchRefresh {
+            core.refreshAccountUntilActive()
+            paymentOpen = false
+        }
     }
 
     /** Asks the Obscura API for the account info; only on user action or after the payment page. */
     fun refresh() {
-        if (refreshing) return
+        if (!refreshing) launchRefresh { core.request(Request.RefreshAccount) }
+    }
+
+    /** One refresh at a time: a new one replaces the old one. A cancelled one changes nothing any more. */
+    private fun launchRefresh(block: suspend () -> Unit) {
+        refreshJob?.cancel()
         refreshing = true
-        viewModelScope.launch {
+        refreshJob = viewModelScope.launch {
             try {
-                core.request(Request.RefreshAccount)
+                block()
             } catch (e: CoreRequestException) {
                 errorCode = e.code
-            } finally {
-                refreshing = false
             }
+            refreshing = false
         }
     }
 

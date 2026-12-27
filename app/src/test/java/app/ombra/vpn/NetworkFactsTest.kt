@@ -48,6 +48,16 @@ class NetworkFactsTest {
     }
 
     @Test
+    fun aFailedLookupKeepsWhatRustHasForTheSameInterface() {
+        val failed = wlan.copy(interfaceIndex = -1, mtu = 0)
+        val reported = RustNetwork("wlan0", 30, networkHandle = 1L, mtuHint = 1472)
+        assertEquals(reported, rustNetwork(1L, failed.afterFailedLookup(reported)))
+        // The index of another interface says nothing.
+        assertNull(rustNetwork(1L, failed.afterFailedLookup(reported.copy(name = "rmnet1"))))
+        assertNull(rustNetwork(1L, failed.afterFailedLookup(null)))
+    }
+
+    @Test
     fun networkFactsFillTheSystemState() {
         val before = SystemState(alwaysOn = true, lockdown = false, backgroundRestricted = true)
         val after = before.withNetwork(wlan)

@@ -52,7 +52,7 @@ class QuickTileService : TileService() {
         // Always-on can change in Settings while nothing here watches it, so read it again now.
         CoreHost.refreshSystemState()
         val view = CoreHost.statusView.value.copy(canDisconnect = CoreHost.systemState.value.alwaysOn != true)
-        when (ServicePolicy.tileAction(view)) {
+        when (ServicePolicy.tileAction(view, loggedOut = CoreHost.isLoggedOut)) {
             ServicePolicy.TileAction.Connect -> connect()
             // Only the owner of a locked phone may turn the protection off.
             ServicePolicy.TileAction.Disconnect -> if (isSecure) unlockAndRun(::disconnect) else disconnect()

@@ -1,10 +1,14 @@
 package app.ombra.ui.connect
 
 import android.os.SystemClock
-import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.ombra.core.model.ExitSelector
+import app.ombra.core.model.OneExit
+import app.ombra.core.model.OneRelay
 import app.ombra.core.model.RelaySelector
 import app.ombra.core.model.TunnelMode
 import app.ombra.core.model.VpnStatus
@@ -40,9 +44,14 @@ class ConnectViewModel(
     private val pending = MutableStateFlow<PendingAction?>(null)
     private var pendingTimeout: Job? = null
 
+    /** Collected all the time, with one gate: an error that lasts still shows when the user returns to Connect. */
     private val shownError = core.status
         .map { (it?.vpnStatus as? VpnStatus.Connecting)?.connectError }
         .gated(now)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val exits: List<OneExit> get() = core.exits.value?.value?.exits.orEmpty()
+    private val relays: List<OneRelay> get() = core.relays.value?.value.orEmpty()
 
     private val lists = combine(core.exits, core.relays) { exits, relays ->
         exits?.value?.exits.orEmpty() to relays?.value.orEmpty()
@@ -51,7 +60,12 @@ class ConnectViewModel(
     val state: StateFlow<ConnectUiState> =
         combine(core.status, editor.settings, lists, pending, shownError) { status, settings, (exits, relays), pending, error ->
             connectUiState(status, settings, exits, relays, pending, error)
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), ConnectUiState())
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            // The first frame shows what is known already.
+            connectUiState(core.status.value, editor.settings.value, exits, relays, pending = null, error = shownError.value),
+        )
 
     /** Polls the core at 1 Hz while connected and while someone collects (the screen is visible). */
     val stats: StateFlow<LiveStats?> = core.status
@@ -60,6 +74,10 @@ class ConnectViewModel(
         .flatMapLatest { connected -> if (connected) pollStats() else flowOf(null) }
         // The timeout keeps the rate samples over a rotation (PERF-HARDENING-8).
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    /** Code of the last failed settings change (see [app.ombra.ui.requestErrorText]); the screen shows it once. */
+    var errorCode by mutableStateOf<String?>(null)
+        private set
 
     init {
         viewModelScope.launch {
@@ -85,7 +103,7 @@ class ConnectViewModel(
             ErrorFix.UseFastestExit -> { s -> s.copy(exit = ExitSelector.Any) }
             // The lists of the moment when the change is applied.
             ErrorFix.UseAllowedLocation -> { s ->
-                s.withRoute(core.exits.value?.value?.exits.orEmpty(), core.relays.value?.value.orEmpty()) ?: s
+                s.withRoute(exits, relays) ?: s
             }
             ErrorFix.OpenAccount, ErrorFix.OpenHosting -> return
         }
@@ -101,12 +119,17 @@ class ConnectViewModel(
         store { it.copy(exit = ExitSelector.Exit(id)) }
     }
 
+    fun errorShown() {
+        errorCode = null
+    }
+
     private fun store(change: (Settings) -> Settings) {
         viewModelScope.launch {
+            errorCode = null
             try {
                 editor.update(change)
             } catch (e: CoreRequestException) {
-                Log.w(TAG, "settings change failed: ${e.code}")
+                errorCode = e.code
             }
         }
     }
@@ -140,7 +163,6 @@ class ConnectViewModel(
     }
 
     private companion object {
-        const val TAG = "OmbraConnect"
         const val POLL_INTERVAL_MS = 1_000L
         const val PENDING_TIMEOUT_MS = 20_000L
         const val STOP_TIMEOUT_MS = 5_000L

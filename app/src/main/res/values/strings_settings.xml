@@ -56,10 +56,10 @@
     <string name="kill_switch_always_on">Always-on VPN</string>
     <string name="kill_switch_always_on_detail">Android starts Ombra at boot and keeps it on</string>
     <string name="kill_switch_lockdown">Block connections without VPN</string>
-    <string name="kill_switch_lockdown_detail">No app can use the network while the tunnel is down</string>
+    <string name="kill_switch_lockdown_detail">No app in this profile can use the network while the tunnel is down</string>
     <string name="kill_switch_open">Open Android VPN settings</string>
     <string name="kill_switch_open_detail">Only Android can turn these on: tap the gear next to Ombra</string>
-    <string name="kill_switch_note">Even with both on, Android itself checks the connection and looks for Wi-Fi sign-in pages outside the tunnel.</string>
+    <string name="kill_switch_note">Even with both on, Android itself checks the connection and looks for Wi-Fi sign-in pages outside the tunnel. An Android VPN covers only the profile that it runs in: apps in a Private Space, a work profile or another user need their own VPN.</string>
     <string name="kill_switch_unknown">Ombra can read these after its first connect. Set them under the gear next to Ombra.</string>
 
     <!-- Account -->
@@ -258,7 +258,7 @@
     <string name="advanced_details_off">Connect to see them</string>
     <string name="advanced_diagnostics">Diagnostics</string>
     <string name="advanced_logs">Keep detailed logs</string>
-    <string name="advanced_logs_detail">Saved on this phone for a debug bundle. Applies after a restart. Off deletes them at once.</string>
+    <string name="advanced_logs_detail">Saved on this phone for a debug bundle. They start after a force stop of Ombra or a restart of the phone. Off deletes them at once.</string>
     <string name="advanced_bundle_detail">Collects logs and network tests into one file that you can share</string>
 
     <!-- Debug bundle -->

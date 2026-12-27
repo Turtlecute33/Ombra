@@ -115,6 +115,9 @@ object CoreHost {
     /** Unsanitized: never send it out of this process without StatusSanitizer. */
     val status: StateFlow<Status?> get() = controller.status
 
+    /** True when Rust reported that there is no account; false also before the first status. */
+    val isLoggedOut: Boolean get() = status.value?.isLoggedIn == false
+
     val settingsStore: SettingsStore get() = controller.settingsStore
 
     var vpnWanted: Boolean
@@ -159,6 +162,8 @@ object CoreHost {
             StatusView.of(current, isWanted && service != null, settings.hideNotificationDetails, system.alwaysOn == true)
         }.stateIn(scope, SharingStarted.Eagerly, StatusView(StatusView.Phase.NotProtected))
         scope.launch { statusView.collect { QuickTileService.requestUpdate(appContext) } }
+        // "Tap to log in" is done, also when the user logged in without a tap on it.
+        scope.launch { ServicePolicy.logins(status).collect { VpnNotifications.clearAlert(appContext) } }
         refreshSystemState()
         Callbacks.setHostHandler(hostHandler)
     }

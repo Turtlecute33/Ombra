@@ -8,6 +8,7 @@ import app.ombra.data.CoreSource
 import app.ombra.data.SettingsEditor
 import app.ombra.data.UiPrefs
 import app.ombra.ipc.Settings
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -21,7 +22,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /** What the app shows at the top level. */
 enum class AppStage {
-    /** No status from the core yet. */
+    /** No status from the core yet, only at the start (see [stageIn]). */
     Loading,
 
     /** Logged out, or a new account whose number the user has not confirmed yet. */
@@ -34,6 +35,13 @@ fun stageOf(status: Status?): AppStage = when {
     !status.isLoggedIn || status.inNewAccountFlow -> AppStage.Onboarding
     else -> AppStage.Main
 }
+
+/**
+ * [stageOf] each status of the core. A null status after the first one keeps the stage: :vpn died (Android ends it with
+ * the VPN off), and the new process pushes a status soon. The user stays on the open page.
+ */
+fun CoreSource.stageIn(scope: CoroutineScope): StateFlow<AppStage> =
+    status.filterNotNull().map(::stageOf).stateIn(scope, SharingStarted.Eagerly, stageOf(status.value))
 
 /** True when a fresh launch should connect: auto-connect is on and the tunnel is down. */
 fun shouldAutoConnect(status: Status, settings: Settings): Boolean =
@@ -52,9 +60,7 @@ suspend fun CoreSource.shouldAutoConnectOnLaunch(wait: Duration): Boolean = with
 class AppViewModel(val core: CoreSource, val prefs: UiPrefs, val isDemo: Boolean = false) : ViewModel() {
     val editor = SettingsEditor(core, viewModelScope)
 
-    val stage: StateFlow<AppStage> = core.status
-        .map(::stageOf)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, stageOf(core.status.value))
+    val stage: StateFlow<AppStage> = core.stageIn(viewModelScope)
 
     suspend fun autoConnectOnLaunch(): Boolean = core.shouldAutoConnectOnLaunch(AUTO_CONNECT_WAIT)
 

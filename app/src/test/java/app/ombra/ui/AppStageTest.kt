@@ -30,6 +30,29 @@ class AppStageTest {
     }
 
     @Test
+    fun aRestartOfTheVpnProcessKeepsTheStage() = runTest {
+        val core = FakeCore()
+        val stage = core.stageIn(backgroundScope)
+        runCurrent()
+        assertEquals(AppStage.Loading, stage.value)
+
+        core.status.value = loggedIn
+        runCurrent()
+        assertEquals(AppStage.Main, stage.value)
+        core.status.value = null
+        runCurrent()
+        assertEquals(AppStage.Main, stage.value, "the user stays on the open page")
+        core.status.value = loggedIn
+        runCurrent()
+        assertEquals(AppStage.Main, stage.value)
+
+        core.status.value = null
+        core.status.value = loggedOut
+        runCurrent()
+        assertEquals(AppStage.Onboarding, stage.value)
+    }
+
+    @Test
     fun autoConnectNeedsTheSettingAnAccountAndADownTunnel() {
         assertTrue(shouldAutoConnect(loggedIn, autoConnect))
         assertFalse(shouldAutoConnect(loggedIn, Settings()))

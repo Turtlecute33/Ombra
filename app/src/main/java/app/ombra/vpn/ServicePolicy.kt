@@ -3,6 +3,12 @@ package app.ombra.vpn
 import android.net.VpnService
 import app.ombra.core.model.Status
 import app.ombra.core.model.VpnStatus
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 
 /** The decisions of OmbraVpnService and the tile, free of Android state so that JVM tests cover them. */
 object ServicePolicy {
@@ -15,6 +21,9 @@ object ServicePolicy {
 
         /** A connect without VPN consent: only an activity can ask for it. */
         data object NeedConsent : Start
+
+        /** A connect of the user without an account: only the app can log in. */
+        data object NeedLogin : Start
 
         /** A restart with nothing to do. */
         data object Stop : Start
@@ -36,10 +45,14 @@ object ServicePolicy {
 
     /**
      * [inForeground] is false when startForeground failed, which for a VPN app means the consent
-     * is missing (VPN apps with consent may start it from the background).
+     * is missing (VPN apps with consent may start it from the background). [loggedOut] is true only
+     * when the core said so: a tunnel without an account connects to nothing and blocks all traffic,
+     * and onboarding has no control that stops it. So a connect of the user (tile, shortcut) starts
+     * none. A [wanted] tunnel waits for the login already (always-on before a login, P12): it stays.
      */
-    fun start(action: String?, inForeground: Boolean, wanted: Boolean): Start = when (action) {
-        OmbraVpnService.ACTION_CONNECT -> connectOrConsent(inForeground, useStoredArgs = false)
+    fun start(action: String?, inForeground: Boolean, wanted: Boolean, loggedOut: Boolean = false): Start = when (action) {
+        OmbraVpnService.ACTION_CONNECT ->
+            if (loggedOut && !wanted) Start.NeedLogin else connectOrConsent(inForeground, useStoredArgs = false)
         // Always-on start by the system.
         VpnService.SERVICE_INTERFACE -> connectOrConsent(inForeground, useStoredArgs = true)
         // Also under always-on: the user asked for it. Lockdown then blocks traffic until a connect.
@@ -63,12 +76,19 @@ object ServicePolicy {
     fun retryInit(ready: Boolean, rustInitialized: Boolean, keystoreFailed: Boolean): Boolean =
         keystoreFailed && !ready && !rustInitialized
 
+    /** One value for each login that happens while this process runs, not for an account that is there at its start. */
+    fun logins(status: Flow<Status?>): Flow<Boolean> =
+        status.filterNotNull().map { it.isLoggedIn }.distinctUntilChanged().drop(1).filter { it }
+
     /** The service goes once the tunnel is down and nobody wants it. A null status is not known yet. */
     fun shouldStop(status: Status?, wanted: Boolean): Boolean = !wanted && status?.vpnStatus is VpnStatus.Disconnected
 
-    /** Under always-on the system owns the tunnel, so the tile opens the app instead of disconnecting. */
-    fun tileAction(view: StatusView): TileAction = when {
-        !view.tunnelInUse -> TileAction.Connect
+    /**
+     * Under always-on the system owns the tunnel, so the tile opens the app instead of disconnecting.
+     * [loggedOut], when the core said so, opens the app too: the user has to log in first (see [start]).
+     */
+    fun tileAction(view: StatusView, loggedOut: Boolean = false): TileAction = when {
+        !view.tunnelInUse -> if (loggedOut) TileAction.OpenApp else TileAction.Connect
         view.canDisconnect -> TileAction.Disconnect
         else -> TileAction.OpenApp
     }

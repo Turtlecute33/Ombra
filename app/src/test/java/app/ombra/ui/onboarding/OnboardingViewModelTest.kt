@@ -2,6 +2,7 @@ package app.ombra.ui.onboarding
 
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import app.ombra.core.AccountNumber
+import app.ombra.core.model.ConnectErrorCode
 import app.ombra.core.model.FreeTrialStatus
 import app.ombra.core.model.ServiceStatus
 import app.ombra.core.model.Status
@@ -9,10 +10,14 @@ import app.ombra.core.model.jsonString
 import app.ombra.ipc.IpcJson
 import app.ombra.ipc.Request
 import app.ombra.ui.FakeCore
+import app.ombra.ui.FakeTunnel
+import app.ombra.ui.LINK_NOT_OPENED
+import app.ombra.ui.connect.connecting
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -21,6 +26,7 @@ import org.junit.After
 import org.junit.Before
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -171,11 +177,71 @@ class OnboardingViewModelTest {
         runCurrent()
         assertEquals(emptyList(), core.requests)
 
-        vm.onPaymentOpened()
+        var opened = 0
+        vm.addTime { opened++ }
+        runCurrent()
+        assertEquals(1, opened)
         vm.onResumed()
         vm.onResumed()
         runCurrent()
         assertEquals(listOf<Request>(Request.RefreshAccount), core.requests)
+    }
+
+    @Test
+    fun aPaymentThatSettlesLateIsSeen() = runTest(dispatcher) {
+        core.accountActive += listOf(false, false, true)
+        val vm = viewModel(newAccount)
+        vm.addTime {}
+        runCurrent()
+        vm.onResumed()
+        advanceUntilIdle()
+        assertEquals(3, core.requests.count { it == Request.RefreshAccount })
+        assertEquals(true, vm.accountActive)
+    }
+
+    @Test
+    fun leavingTheScreenEndsTheAccountCheckAndHoldsThePage() = runTest(dispatcher) {
+        val vm = viewModel(newAccount)
+        vm.addTime {}
+        runCurrent()
+        vm.onResumed()
+        runCurrent()
+        vm.endVisit()
+        advanceUntilIdle()
+        assertEquals(1, core.requests.count { it == Request.RefreshAccount })
+
+        // The next return checks again: the payment was not seen yet.
+        core.accountActive += true
+        vm.onResumed()
+        advanceUntilIdle()
+        assertEquals(2, core.requests.count { it == Request.RefreshAccount })
+        vm.onResumed()
+        advanceUntilIdle()
+        assertEquals(2, core.requests.count { it == Request.RefreshAccount })
+
+        core.status.value = newAccount.copy(vpnStatus = connecting(ConnectErrorCode.AccountExpired))
+        var opened = false
+        vm.addTime(stop = FakeTunnel(core, backgroundScope)) { opened = true }
+        runCurrent()
+        vm.endVisit()
+        advanceUntilIdle()
+        assertFalse(opened)
+        assertEquals(LINK_NOT_OPENED, vm.errorCode)
+    }
+
+    @Test
+    fun aTunnelThatWaitedForTheLoginStopsBeforeThePaymentPage() = runTest(dispatcher) {
+        val vm = viewModel(newAccount.copy(vpnStatus = connecting(ConnectErrorCode.AccountExpired)))
+        val tunnel = FakeTunnel(core, backgroundScope)
+        var opened = false
+        vm.addTime(stop = tunnel) { opened = true }
+        runCurrent()
+        assertFalse(opened, "the tunnel still blocks the page")
+        assertTrue(vm.busy)
+        advanceUntilIdle()
+        assertTrue(opened)
+        assertEquals(1, tunnel.disconnects)
+        assertFalse(vm.busy)
     }
 
     @Test

@@ -17,6 +17,7 @@ fun requestErrorText(code: String): Int = when (code) {
     IpcError.DISCONNECTED, IpcError.CORE_NOT_READY -> R.string.request_error_core
     IpcError.INVALID_ACCOUNT_NUMBER -> R.string.request_error_invalid_account
     IpcError.NOT_ALLOWED -> R.string.request_error_not_allowed
+    LINK_NOT_OPENED -> R.string.link_not_opened
     else -> when (ManagerCmdErrorCode.fromWire(code)) {
         ManagerCmdErrorCode.ApiUnreachable -> R.string.request_error_unreachable
         ManagerCmdErrorCode.ApiRateLimitExceeded -> R.string.request_error_rate_limit

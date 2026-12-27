@@ -55,14 +55,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.scene.Scene
 import androidx.navigation3.ui.NavDisplay
 import app.ombra.R
 import app.ombra.data.CoreSource
+import app.ombra.data.TunnelControl
 import app.ombra.ui.ObscuraLinks
 import app.ombra.ui.SecureContent
+import app.ombra.ui.StopForLinkDialog
 import app.ombra.ui.components.ConfirmDialog
 import app.ombra.ui.components.Icons
 import app.ombra.ui.components.Notice
@@ -70,6 +74,7 @@ import app.ombra.ui.components.NoticeTone
 import app.ombra.ui.components.OmbraMark
 import app.ombra.ui.components.SwitchRow
 import app.ombra.ui.components.copySensitive
+import app.ombra.ui.linkBlocked
 import app.ombra.ui.nav.sharedAxis
 import app.ombra.ui.openLink
 import app.ombra.ui.openPaymentLink
@@ -81,7 +86,7 @@ import kotlinx.coroutines.launch
 
 /** Welcome, log in, create an account. The whole flow runs with FLAG_SECURE. */
 @Composable
-fun OnboardingScreen(core: CoreSource) {
+fun OnboardingScreen(core: CoreSource, tunnel: TunnelControl) {
     SecureContent()
     val vm = viewModel { OnboardingViewModel(core) }
     val backward = sharedAxis<Scene<OnboardingStep>>(forward = false)
@@ -95,7 +100,7 @@ fun OnboardingScreen(core: CoreSource) {
             entry<OnboardingStep.Welcome> { Welcome(onLogin = { vm.open(OnboardingStep.Login) }, onCreate = { vm.open(OnboardingStep.Create) }) }
             entry<OnboardingStep.Login> { Login(vm) }
             entry<OnboardingStep.Create> { Create(vm) }
-            entry<OnboardingStep.NewAccount> { NewAccount(vm) }
+            entry<OnboardingStep.NewAccount> { NewAccount(vm, core, tunnel) }
         },
     )
     // While a request runs, back does nothing; take it here so that no predictive-back preview starts (UI-UX-8).
@@ -340,11 +345,15 @@ private fun TrialRow(trial: Trial?) {
 }
 
 @Composable
-private fun NewAccount(vm: OnboardingViewModel) {
+private fun NewAccount(vm: OnboardingViewModel, core: CoreSource, tunnel: TunnelControl) {
     var saved by rememberSaveable { mutableStateOf(false) }
     var confirmLeave by rememberSaveable { mutableStateOf(false) }
+    // An always-on tunnel that waited for the login can be up here.
+    var confirmStop by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
+    val system by core.system.collectAsStateWithLifecycle()
     val number = vm.newNumber
+    LifecycleStartEffect(vm) { onStopOrDispose { vm.endVisit() } }
     LifecycleResumeEffect(vm) {
         vm.onResumed()
         onPauseOrDispose {}
@@ -355,11 +364,8 @@ private fun NewAccount(vm: OnboardingViewModel) {
             MainButton(stringResource(R.string.new_account_done), enabled = saved, busy = vm.busy, onClick = vm::finish)
             if (vm.accountActive != true && number != null) {
                 OutlinedButton(
-                    onClick = {
-                        vm.onPaymentOpened()
-                        openPaymentLink(context, number)
-                    },
-                    enabled = saved,
+                    onClick = { if (linkBlocked(core.status.value)) confirmStop = true else vm.addTime { openPaymentLink(context, number) } },
+                    enabled = saved && !vm.busy,
                     modifier = Modifier.fillMaxWidth().widthIn(max = Spacing.maxContentWidth).heightIn(min = 56.dp),
                 ) { Text(stringResource(R.string.new_account_add_time)) }
                 Text(
@@ -400,6 +406,16 @@ private fun NewAccount(vm: OnboardingViewModel) {
         TextButton(onClick = { confirmLeave = true }, enabled = !vm.busy, modifier = Modifier.align(Alignment.CenterHorizontally)) {
             Text(stringResource(R.string.new_account_other))
         }
+    }
+    if (confirmStop && number != null) {
+        StopForLinkDialog(
+            lockdown = system?.lockdown == true,
+            onConfirm = {
+                confirmStop = false
+                vm.addTime(stop = tunnel) { openPaymentLink(context, number) }
+            },
+            onDismiss = { confirmStop = false },
+        )
     }
     if (confirmLeave) {
         ConfirmDialog(

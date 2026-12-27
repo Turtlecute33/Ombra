@@ -11,10 +11,15 @@ import androidx.lifecycle.viewModelScope
 import app.ombra.core.model.Status
 import app.ombra.data.CoreRequestException
 import app.ombra.data.CoreSource
+import app.ombra.data.TunnelControl
 import app.ombra.data.createAccount
+import app.ombra.data.refreshAccountUntilActive
 import app.ombra.data.revealAccountNumber
 import app.ombra.data.serviceStatus
 import app.ombra.ipc.Request
+import app.ombra.ui.LINK_NOT_OPENED
+import app.ombra.ui.stopForLink
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 sealed interface OnboardingStep {
@@ -64,8 +69,12 @@ class OnboardingViewModel(private val core: CoreSource) : ViewModel() {
     var accountActive by mutableStateOf<Boolean?>(null)
         private set
 
-    /** The payment page is open in the browser; the account info is refreshed on return. */
+    /** The payment page was open in the browser; the account info is refreshed on return, until that refresh ends. */
     private var paymentOpen = false
+    private var refreshJob: Job? = null
+
+    /** Add time was tapped, and the screen did not stop since then. */
+    private var openingPayment = false
 
     init {
         viewModelScope.launch { core.status.collect(::onStatus) }
@@ -101,18 +110,33 @@ class OnboardingViewModel(private val core: CoreSource) : ViewModel() {
 
     fun reveal() = launchRequest { newNumber = core.revealAccountNumber() }
 
-    /** Call when the payment page opens; the account info is refreshed when the user comes back. */
-    fun onPaymentOpened() {
+    /**
+     * [open]s the payment page; the account info is refreshed when the user comes back. [stop] is the tunnel when the
+     * user agreed to stop it for the page (see [stopForLink]), else null.
+     */
+    fun addTime(stop: TunnelControl? = null, open: () -> Unit) = launchRequest {
+        openingPayment = true
+        if (stop != null) core.stopForLink(stop)
+        // The user left during the wait: no page with the account number opens over another app.
+        if (!openingPayment) throw CoreRequestException(LINK_NOT_OPENED)
         paymentOpen = true
+        open()
+    }
+
+    /** The screen stopped (the app went to the background, or the payment page opened). */
+    fun endVisit() {
+        openingPayment = false
+        refreshJob?.cancel()
     }
 
     /** Call when the screen resumes: after the payment page, the account info may have changed. */
     fun onResumed() {
         if (!paymentOpen) return
-        paymentOpen = false
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             try {
-                core.request(Request.RefreshAccount)
+                core.refreshAccountUntilActive()
+                paymentOpen = false
             } catch (e: CoreRequestException) {
                 // The periodic refresh in :vpn catches up later.
             }

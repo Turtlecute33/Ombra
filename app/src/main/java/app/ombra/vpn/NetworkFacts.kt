@@ -35,5 +35,12 @@ fun rustNetwork(networkHandle: Long, link: LinkFacts?): RustNetwork? {
     return RustNetwork(name, link.interfaceIndex, networkHandle, link.mtu)
 }
 
+/**
+ * The facts after a failed interface lookup: an interface keeps its index while it exists, so [reported], which Rust
+ * has now, still counts for the same interface. Without it the network would read as lost and end a live tunnel.
+ */
+fun LinkFacts.afterFailedLookup(reported: RustNetwork?): LinkFacts =
+    if (reported != null && reported.name == interfaceName) copy(interfaceIndex = reported.index, mtu = reported.mtuHint) else this
+
 /** [link] null means "no network". */
 fun SystemState.withNetwork(link: LinkFacts?): SystemState = copy(privateDnsServer = link?.privateDnsServer)

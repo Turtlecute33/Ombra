@@ -5,8 +5,18 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
 import androidx.core.net.toUri
 import app.ombra.R
+import app.ombra.core.model.Status
+import app.ombra.core.model.VpnStatus
+import app.ombra.data.CoreSource
+import app.ombra.data.TunnelControl
+import app.ombra.ui.components.ConfirmDialog
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 
 /** Obscura web pages that Ombra opens in the browser. Kotlin never loads them itself. */
 object ObscuraLinks {
@@ -29,6 +39,38 @@ object OmbraLinks {
     const val X = "https://x.com/turtlecute33"
     const val NOSTR = "https://primal.net/turtlecute"
 }
+
+/**
+ * True while the tunnel cannot connect and holds all traffic, for example because the account has no time: no web page
+ * loads then, so a payment link asks first (see [StopForLinkDialog]). A connect without an error is short, and the page
+ * loads when the tunnel is up. A browser that split tunnelling keeps outside the tunnel gets the question too.
+ */
+fun linkBlocked(status: Status?): Boolean = (status?.vpnStatus as? VpnStatus.Connecting)?.connectError != null
+
+/** Code of a request that stopped the tunnel for a page that then did not open (see [requestErrorText]). */
+const val LINK_NOT_OPENED = "linkNotOpened"
+
+/**
+ * Stops a tunnel that blocks a link and waits until it is down, at most [STOP_WAIT]. Only after the user confirmed it:
+ * apps then use the network without the VPN. A tunnel that came up meanwhile blocks nothing and stays.
+ */
+suspend fun CoreSource.stopForLink(tunnel: TunnelControl) {
+    if (!linkBlocked(status.value)) return
+    tunnel.disconnect()
+    withTimeoutOrNull(STOP_WAIT) { status.first { it?.vpnStatus !is VpnStatus.Connecting } }
+}
+
+private val STOP_WAIT = 5.seconds
+
+/** Asks before a link stops the tunnel. With [lockdown] ("Block connections without VPN"), Android blocks the page also after that. */
+@Composable
+fun StopForLinkDialog(lockdown: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit) = ConfirmDialog(
+    title = stringResource(R.string.link_blocked_title),
+    text = stringResource(if (lockdown) R.string.link_blocked_lockdown else R.string.link_blocked_text),
+    confirmLabel = stringResource(R.string.link_blocked_action),
+    onConfirm = onConfirm,
+    onDismiss = onDismiss,
+)
 
 /** Opens [url] in the browser; says so when no app can open it. */
 fun openLink(context: Context, url: String) = openExternal(context, Intent(Intent.ACTION_VIEW, url.toUri()))

@@ -18,6 +18,11 @@
     <string name="copied">Copied. The clipboard clears in a minute.</string>
     <string name="no_app_for_link">No app on this device can open this</string>
     <string name="no_default_browser">Set a default browser in the Android settings. This link holds your account number, so Ombra does not let other apps open it.</string>
+    <string name="link_blocked_title">Stop the connection?</string>
+    <string name="link_blocked_text">Ombra blocks all traffic while it cannot connect, so the page cannot load. Stop the connection and open the page? Your apps then use the network without the VPN.</string>
+    <string name="link_blocked_lockdown">Ombra blocks all traffic while it cannot connect, so the page cannot load. Block connections without VPN is on too: the page loads only after you turn that off in the Android VPN settings. Stop the connection and open the page?</string>
+    <string name="link_blocked_action">Stop and open</string>
+    <string name="link_not_opened">The connection is stopped, but the page did not open. Tap Add time again.</string>
 
     <!-- Connect: status -->
     <string name="status_loading">Starting</string>
@@ -108,14 +113,14 @@
     <string name="error_api_unreachable">Cannot reach the Obscura API. You may be offline, or this network blocks it.</string>
     <string name="error_invalid_account">Obscura does not accept this account number. Log out and enter it again.</string>
     <string name="error_no_internet">No internet connection. Ombra connects when the network is back.</string>
-    <string name="error_no_longer_supported">This version of Ombra is too old for the Obscura servers. Update the app.</string>
+    <string name="error_no_longer_supported">This version of Ombra is too old for the Obscura servers. Tap Cancel, then update the app: Ombra blocks all traffic while it cannot connect.</string>
     <string name="error_no_relay">Cannot reach any relay. This network may block QUIC (UDP).</string>
     <string name="error_no_relay_tcp">Cannot reach any relay over TCP/TLS. This network may block VPN traffic.</string>
     <string name="error_no_relay_chosen">Cannot reach the entry relay that you chose.</string>
     <string name="error_no_relay_hosting">Ombra cannot reach an entry relay that your hosting provider rules allow. The network may block the connection.</string>
     <string name="error_no_allowed_server_location">No server at the location that you chose fits your hosting provider rules.</string>
     <string name="error_no_allowed_server">Ombra got no server that your hosting provider rules allow.</string>
-    <string name="error_no_slots">All device slots of your account are in use. Disconnect another device, or delete a WireGuard configuration on obscura.com.</string>
+    <string name="error_no_slots">All device slots of your account are in use. Disconnect another device, or delete a WireGuard configuration on obscura.com. On this phone, tap Cancel first: Ombra blocks all traffic while it cannot connect.</string>
     <string name="error_not_logged_in">You are logged out. Log in to connect.</string>
     <string name="error_udp_handshake">UDP seems blocked on this network. Switch to Stealth?</string>
     <string name="error_exit_gone">The exit location that you chose is not in the server list now. Choose a different location.</string>
@@ -140,7 +145,7 @@
     <string name="request_error_api">The Obscura API answered with an error. Try again.</string>
     <string name="request_error_invalid_account">Obscura does not accept this account number.</string>
     <string name="request_error_too_old">This version of Ombra is too old. Update the app.</string>
-    <string name="request_error_save">Ombra could not save the account on this device.</string>
+    <string name="request_error_save">Ombra could not save this on the device. The storage may be full.</string>
     <string name="request_error_timeout">The request took too long. Try again.</string>
     <string name="request_error_core">The VPN service does not answer. Try again.</string>
     <string name="request_error_not_allowed">This build of Ombra does not allow this.</string>

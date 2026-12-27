@@ -59,6 +59,8 @@ Android 16 or newer (API 36), arm64.
   Ombra sends no referral. Login with an existing account never sends one.
 - Ombra talks to the Obscura API outside the tunnel, also in Stealth mode. The network can see the
   name of the API (in the DNS lookup and in TLS), and the API sees your IP address.
+- An Android VPN covers only the profile that it runs in. Apps in a Private Space, a work profile or
+  another user need their own VPN.
 - The Obscura API sees that you use Ombra and which version: the User-Agent is
   `Ombra-Android/<version>`, as the Obscura API documentation asks of other clients.
 - Settings › Support has links to donate and to the developer on X and Nostr. They open in your
@@ -122,7 +124,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 ./gradlew :app:assembleDebug :app:testDeb
 
 Gradle builds the Rust core with `scripts/build-rust.zsh` (offline, 16 KB pages, stripped). Release
 builds are signed with the key that `scripts/make-release-key.sh` makes; without it,
-`assembleRelease` makes an unsigned APK. The release APK is about 12.6 MB (estimate); the Rust core is
+`assembleRelease` makes an unsigned APK. The release APK is about 12.7 MB (estimate); the Rust core is
 about 9.2 MB of it (with LTO).
 
 Before each release, run `scripts/update-hosting.zsh`. It writes the table of hosting providers in the

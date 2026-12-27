@@ -68,7 +68,7 @@ Ombra/
                                account, onboarding, about), navigation, MainActivity
     src/main/aidl/app/ombra/ipc/   IOmbraCore.aidl, IStateListener.aidl, IResultCallback.aidl
   rust/obscura-core/           Upstream rustlib, vendored, plus our patches (one git commit per patch)
-  rust/quinn-proto/            quinn-proto 0.11.19 from crates.io with the patches Q1 to Q3 (rust/UPSTREAM.md)
+  rust/quinn-proto/            quinn-proto 0.11.19 from crates.io with the patches Q1 to Q7 (rust/UPSTREAM.md)
   rust/lab-relay/              The far end of the LAN lab: the relay and the exit of the test relay as one program,
                                with its Dockerfile and compose.yaml (docs/research/measure.md)
   rust/UPSTREAM.md             Upstream commit, how to update, list of our patches
@@ -118,6 +118,12 @@ Two processes in one APK:
   with the flag set, send `{"setTunnelArgs":{"args":null,"active":true}}`.
 - System always-on start (`SERVICE_INTERFACE` action): same command.
 - `onRevoke()`: disconnect, clear the wanted flag, stop.
+- A connect of the user (`ACTION_CONNECT`: tile, shortcut, app) while Rust reports no account starts no
+  tunnel: it could only block all traffic, and onboarding has no control that stops it. The service posts
+  the alert "You are logged out. Tap to log in" and stops; the tile opens the app when it knows this. A
+  tunnel that is wanted already (always-on before a login, P12) stays up and waits for the login.
+- After a refused connect the wanted flag goes off. After a timeout of the connect command it stays on,
+  because Rust can still connect later and then needs the running service for the TUN.
 - Call `startForeground` at once in `onStartCommand`, before Rust starts.
 - Never call `VpnService.prepare()` in the service. The UI asks for consent.
 - Unregister every callback in `onDestroy`.
@@ -270,7 +276,8 @@ interface IResultCallback { oneway void onResult(String okJson, String errorCode
   - `:vpn` encodes each push once, on the `ombra-ipc` thread. The UI decompresses and decodes on the
     binder thread that delivers the push, never on the main thread. Binder delivers the oneway calls
     to one object one at a time and in order, so a compressed push cannot overtake a plain one.
-  - Each bind sends a full snapshot, and the UI binds again at each return to the app. `:vpn` keeps
+  - Each bind sends a full snapshot (settings and system facts first, then the status, the large lists
+    last), and the UI binds again at each return to the app. `:vpn` keeps
     the last compressed push of each kind with its JSON String and uses it again for the same String
     (`CoreService.encode`). The UI skips a compressed push whose bytes are equal to the last one of
     that kind (`StateListener`), so an unchanged list is not decompressed and decoded again. If code
@@ -363,6 +370,7 @@ Screens (bottom navigation with 3 destinations: Connect, Locations, Settings):
    the control are in the centre of the free space, and the notices, the route card and the live row
    are at the bottom, 12 dp apart. A higher content scrolls.
    "Protected" and "Not protected" have no second line; the other states and lockdown keep theirs.
+   With no status from the core for 8 s, the screen says what to do, as at the start of the app.
 3. **Locations**: tabs or a switch for Exit / Entry. Search, pinned on top, "Fastest" (any), countries
    that expand to cities, and cities that expand to single servers (show `datacenter_id`, provider).
    Pin by long press or a trailing icon. Flags from regional-indicator emoji.
@@ -373,6 +381,13 @@ Screens (bottom navigation with 3 destinations: Connect, Locations, Settings):
 4. **Settings** (grouped, short descriptions under each item):
    - Account card (status, days left, add time -> link in the default browser only, never a chooser, account number reveal/copy with
      `ClipDescription.EXTRA_IS_SENSITIVE`, log out, delete account with strong confirmation).
+     While the tunnel cannot connect (connecting with a connect error) it blocks all traffic, also of the
+     browser. So "Add time" (here and in onboarding) then asks first; after a yes it disconnects, waits up
+     to 5 s for that and opens the page, or says that the page did not open when the user left meanwhile.
+     A connect without an error is short, so the page opens at once. With "Block connections without VPN"
+     on, the dialog says that this setting must be off too.
+     After the payment page the app asks for the account info up to 5 times, 3 s apart, until the
+     account is active; it stops when the user leaves and starts again on the next return.
    - Connection: protocol (Stealth QUIC / Speed WireGuard UDP / TCP-TLS for restrictive networks),
      packet padding (state the real cost), small-MTU compatibility, UDP MTU, auto-connect on launch.
    - Hosting providers (P53): one switch "Different providers for entry and exit", then for the entry
@@ -414,7 +429,8 @@ to first frame on a mid-range phone.
 Rust P4 (Stealth/QUIC path and shared data path), in this order:
 - A2: 1 Hz quinn path stats (rtt, cwnd, current_mtu, lost, black holes, probes, ack counts,
   datagram send buffer space) at DEBUG level, logcat only, only with Diagnostics on. The debug
-  bundle reads logcat with `ObscuraNative:I`, so it does not get them.
+  bundle reads logcat with `ObscuraNative:I`, so it does not get them. When Diagnostics goes off,
+  logcat gets only warnings and errors from that moment (P70), not only after the next process start.
 - B1: MTU floor 1350 (`initial_mtu` + `min_mtu`) when the interface MTU (CLAT-aware) is >= 1378 and
   `forceSmallMtu` is off, with guard 1 (second relay race without the floor after 2 s) and guard 2
   (large liveness probe every 10th busy probe; 3 large lost while small ones return -> reconnect
@@ -429,6 +445,9 @@ Rust P4 (Stealth/QUIC path and shared data path), in this order:
   (`rust/UPSTREAM.md` P27); `quinn-proto` is a direct dependency only for one type of the
   `Controller` trait. B5: padding stays
   opt-in. B6: UDP sockets only: SO_RCVBUF 8 MiB (P28), SO_SNDBUF 2 MiB, log the effective values.
+  On Android the send buffer of the QUIC socket follows the rate (P68): 1/8 s of what the tunnel sent
+  in the last second, from 128 KiB to the 2 MiB, so that an upload on a slow first hop does not put
+  seconds of data into the queue of the phone. The packets to the relay have no ECN mark (P66).
 - C1: batch TUN reads (until EAGAIN or 100 packets). C2: do not hold `wg_state` across quinn calls.
   C3: no per-packet heap copy (buffer pool). C4: a decrypted packet from the exit counts as proof
   of life for the liveness checker. C5: the 1 Hz tick log goes to DEBUG and is never persisted.
@@ -437,7 +456,11 @@ Rust P4 (Stealth/QUIC path and shared data path), in this order:
   When the network is lost with no new one, a live tunnel first waits 5 s for the next network (P50),
   and the move sends its first packet at once (quinn-proto patch Q3). Then, as before:
   (after-sleep strictness); fall back to a full reconnect if liveness is dead within about 3 s or
-  the MTU floor decision changed. D2: same for Speed mode (new bound socket + WG keepalive; new
+  the MTU floor decision changed. The check after a wake or a move (P67): a probe each 250 ms, with
+  a copy of the WireGuard initiation while there is no session, and the tunnel is dead after 3 s
+  without an answer, or at once after 20 minutes without a packet (the relay closed the connection).
+  A relay answer with the MTU floor wins the race against one without it (P71), so that the tunnel
+  can move later. D2: same for Speed mode (new bound socket + WG keepalive; new
   tunnel if no reply in 3 s).
 - E1: with padding on, coalesce WG messages < 600 B for at most 2 ms or until about 1250 B. E2:
   TCP/TLS mode: one buffer per message batch, one flush.
@@ -545,6 +568,9 @@ Android side:
   server of the owner (`scripts/probe`), with two states of the app in turn. Only the owner runs it. It is
   the last check, for large effects.
 - Which of the three tools to use, and the rules of a comparison: `docs/research/measure.md`.
+- A slow first hop (a queue in the phone itself) is a model on an Android emulator with `tc`, and one lab
+  program runs the old and the new behaviour with an option (`LAB_ECN`, `LAB_SNDBUF`). Method, and the
+  results of the changes of 0.2.24: `docs/research/lab-2026-12-27.md`.
 - Kotlin JVM unit tests: JSON models against the sample JSON in `docs/research/rust-ffi.md`,
   `AccountNumber` (Verhoeff), settings serialization, sanitizer, state reducers.
 - Contract: the Rust test `kotlin_contract_test.rs` writes `app/src/test/resources/core-contract.json`

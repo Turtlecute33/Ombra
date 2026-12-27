@@ -52,8 +52,8 @@ class StatePushProbeTest {
                 probe.await().addListener(listener)
                 List(4) { pushes.receive() }.toMap()
             }
-            // Compressed and plain pushes keep the order in which they were sent.
-            assertEquals(listOf(StateKind.EXITS, StateKind.RELAYS, StateKind.SETTINGS, StateKind.SYSTEM), received.keys.toList())
+            // Compressed and plain pushes keep the order in which they were sent: the small ones first (StateFeed.snapshot).
+            assertEquals(listOf(StateKind.SETTINGS, StateKind.SYSTEM, StateKind.EXITS, StateKind.RELAYS), received.keys.toList())
             assertEquals(StatePushProbe.EXITS, IpcJson.decodeFromString(EXITS, received.getValue(StateKind.EXITS)))
             assertEquals(
                 StatePushProbe.RELAYS.value.map { it.copy(tlsCert = "") },

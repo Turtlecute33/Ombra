@@ -86,6 +86,19 @@ fun EmptyState(
     }
 }
 
+/** True once the core gave no status for 8 s since this entered the composition: the screen then says what to do. */
+@Composable
+fun slowStart(): Boolean {
+    var slow by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(SLOW_START_MS)
+        slow = true
+    }
+    return slow
+}
+
+private const val SLOW_START_MS = 8_000L
+
 /** Waiting for something that is usually quick: nothing for [delayMs], then a loading indicator. */
 @Composable
 fun LoadingState(modifier: Modifier = Modifier, delayMs: Long = 400) {

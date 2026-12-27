@@ -40,7 +40,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import app.ombra.R
 import app.ombra.core.AccountNumber
 import app.ombra.data.CoreSource
+import app.ombra.data.TunnelControl
 import app.ombra.ui.SecureContent
+import app.ombra.ui.StopForLinkDialog
 import app.ombra.ui.components.ConfirmDialog
 import app.ombra.ui.components.Icons
 import app.ombra.ui.components.ListRow
@@ -49,6 +51,7 @@ import app.ombra.ui.components.RowGroup
 import app.ombra.ui.components.SectionHeader
 import app.ombra.ui.components.copySensitive
 import app.ombra.ui.confirmScreenLock
+import app.ombra.ui.linkBlocked
 import app.ombra.ui.openPaymentLink
 import app.ombra.ui.theme.OmbraTextStyles
 import app.ombra.ui.theme.OmbraTheme
@@ -62,15 +65,20 @@ private enum class DeleteStep { None, First, Final }
  * secure on this page: it can show the account number.
  */
 @Composable
-fun AccountScreen(core: CoreSource, onBack: () -> Unit) {
+fun AccountScreen(core: CoreSource, tunnel: TunnelControl, onBack: () -> Unit) {
     SecureContent()
     val vm = viewModel { AccountViewModel(core) }
     val account by vm.account.collectAsStateWithLifecycle()
+    val system by core.system.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipLabel = stringResource(R.string.new_account_clip_label)
     val lockTitle = stringResource(R.string.account_lock_title)
     var confirmLogout by rememberSaveable { mutableStateOf(false) }
     var deleteStep by rememberSaveable { mutableStateOf(DeleteStep.None) }
+    var confirmStop by rememberSaveable { mutableStateOf(false) }
+    val addTime = { stop: TunnelControl? ->
+        vm.afterScreenLock(context, lockTitle) { vm.addTime(stop) { number -> openPaymentLink(context, number) } }
+    }
     RequestErrorMessage(vm.errorCode, vm::errorShown)
 
     // The number leaves memory when the app goes to the background; the payment page counts too.
@@ -84,9 +92,7 @@ fun AccountScreen(core: CoreSource, onBack: () -> Unit) {
         StatusCard(account, refreshing = vm.refreshing, onRefresh = vm::refresh)
         Column(Modifier.padding(horizontal = Spacing.screen, vertical = Spacing.l)) {
             Button(
-                onClick = {
-                    vm.afterScreenLock(context, lockTitle) { vm.addTime { number -> openPaymentLink(context, number) } }
-                },
+                onClick = { if (linkBlocked(core.status.value)) confirmStop = true else addTime(null) },
                 enabled = !vm.busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             ) {
@@ -134,6 +140,16 @@ fun AccountScreen(core: CoreSource, onBack: () -> Unit) {
         }
     }
 
+    if (confirmStop) {
+        StopForLinkDialog(
+            lockdown = system?.lockdown == true,
+            onConfirm = {
+                confirmStop = false
+                addTime(tunnel)
+            },
+            onDismiss = { confirmStop = false },
+        )
+    }
     if (confirmLogout) {
         ConfirmDialog(
             title = stringResource(R.string.settings_logout),

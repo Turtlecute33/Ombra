@@ -42,13 +42,16 @@ class StateFeed(
         StateKind.SYSTEM to system.drop(1).map(::systemJson),
     )
 
-    /** The current value of every kind that has one, for a new listener. */
+    /**
+     * The current value of every kind that has one, for a new listener. The settings go before the status, which
+     * opens the first screen, and the lists go last: they take the longest to decode, and the route card must not wait for them.
+     */
     fun snapshot(): List<Pair<Int, String>> = buildList {
+        add(StateKind.SETTINGS to settingsJson(settings.value))
+        add(StateKind.SYSTEM to systemJson(system.value))
         status.value?.let { add(StateKind.STATUS to statusJson(it)) }
         exits.value?.let { add(StateKind.EXITS to exitsJson(it)) }
         relays.value?.let { add(StateKind.RELAYS to relaysJson(it)) }
-        add(StateKind.SETTINGS to settingsJson(settings.value))
-        add(StateKind.SYSTEM to systemJson(system.value))
     }
 
     private fun statusJson(status: Status): String = StatusSanitizer.sanitizedJson(status)

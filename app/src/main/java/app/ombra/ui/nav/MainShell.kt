@@ -118,7 +118,7 @@ fun MainShell(core: CoreSource, editor: SettingsEditor, tunnel: TunnelControl, p
                     entry<Route.SettingsPage>(metadata = pushed) { route ->
                         val open = { page: Page -> nav.push(Route.SettingsPage(page)) }
                         when (route.page) {
-                            Page.Account -> AccountScreen(core, onBack = nav::back)
+                            Page.Account -> AccountScreen(core, tunnel, onBack = nav::back)
                             Page.Connection -> ConnectionScreen(core, editor, onBack = nav::back)
                             Page.Hosting -> HostingScreen(core, editor, onBack = nav::back)
                             Page.Dns -> DnsScreen(core, editor, onBack = nav::back)

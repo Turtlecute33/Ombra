@@ -34,14 +34,14 @@ class StateFeedTest {
         CachedValue(version, 1_700_000_000, ExitList(ids.map { OneExit(it, "DE", "ber", "Berlin") }))
 
     @Test
-    fun snapshotHasSettingsAndSystemAlwaysAndOtherKindsOnceKnown() {
+    fun snapshotHasSettingsAndSystemFirstAndOtherKindsOnceKnownWithTheListsLast() {
         assertEquals(listOf(StateKind.SETTINGS, StateKind.SYSTEM), feed.snapshot().map { it.first })
 
         status.value = Status(version = "v1", accountId = number)
         exits.value = exitList("e1", "x1")
         relays.value = CachedValue("r1", 1_700_000_000, listOf(relay))
         assertEquals(
-            listOf(StateKind.STATUS, StateKind.EXITS, StateKind.RELAYS, StateKind.SETTINGS, StateKind.SYSTEM),
+            listOf(StateKind.SETTINGS, StateKind.SYSTEM, StateKind.STATUS, StateKind.EXITS, StateKind.RELAYS),
             feed.snapshot().map { it.first },
         )
     }
@@ -117,7 +117,7 @@ class StateFeedTest {
         runCurrent()
         assertTrue(pushes.values.all { it.isEmpty() }, "the snapshot has the current values")
         assertEquals(
-            listOf(StateKind.STATUS, StateKind.EXITS, StateKind.SETTINGS, StateKind.SYSTEM),
+            listOf(StateKind.SETTINGS, StateKind.SYSTEM, StateKind.STATUS, StateKind.EXITS),
             feed.snapshot().map { it.first },
         )
 

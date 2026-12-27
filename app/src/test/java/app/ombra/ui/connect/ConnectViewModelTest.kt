@@ -112,6 +112,52 @@ class ConnectViewModelTest {
     }
 
     @Test
+    fun anErrorThatLastsStaysWhenTheUserComesBack() = runTest(dispatcher) {
+        core.status.value = status(connecting(ConnectErrorCode.ApiUnreachable))
+        val vm = ConnectViewModel(core, SettingsEditor(core, backgroundScope), now = { testScheduler.currentTime })
+        val seen = mutableListOf<ConnectErrorCode?>()
+        val visit = backgroundScope.launch { vm.state.collect {} }
+        advanceTimeBy(5_001)
+        assertEquals(ConnectErrorCode.ApiUnreachable, vm.state.value.error)
+
+        // Longer than the stop timeout of the state.
+        visit.cancel()
+        advanceTimeBy(30_000)
+        backgroundScope.launch { vm.state.collect { seen += it.error } }
+        advanceTimeBy(6_000)
+        assertEquals(setOf<ConnectErrorCode?>(ConnectErrorCode.ApiUnreachable), seen.toSet())
+    }
+
+    @Test
+    fun anErrorThatHealedWhileTheScreenWasHiddenWaitsAgain() = runTest(dispatcher) {
+        core.status.value = status(connecting(ConnectErrorCode.ApiUnreachable))
+        val vm = ConnectViewModel(core, SettingsEditor(core, backgroundScope), now = { testScheduler.currentTime })
+        advanceTimeBy(6_000)
+        core.status.value = status(connected())
+        advanceTimeBy(6_000)
+        core.status.value = status(connecting(ConnectErrorCode.ApiUnreachable))
+        runCurrent()
+        backgroundScope.launch { vm.state.collect {} }
+        advanceTimeBy(4_000)
+        assertNull(vm.state.value.error)
+        advanceTimeBy(1_001)
+        assertEquals(ConnectErrorCode.ApiUnreachable, vm.state.value.error)
+    }
+
+    @Test
+    fun theFirstStateShowsTheKnownStatusAndChoice() = runTest(dispatcher) {
+        core.exits.value = CachedValue("v", 0, ExitList(listOf(stockholm)))
+        core.settings.value = Settings(exit = ExitSelector.City("se", "sto"))
+        core.status.value = status(connected())
+        val vm = ConnectViewModel(core, SettingsEditor(core, backgroundScope), now = { testScheduler.currentTime })
+        assertEquals(ConnectPhase.Connected, vm.state.value.phase)
+        core.status.value = status(VpnStatus.Disconnected)
+        val idle = ConnectViewModel(core, SettingsEditor(core, backgroundScope), now = { testScheduler.currentTime })
+        assertEquals(ConnectPhase.Disconnected, idle.state.value.phase)
+        assertEquals("Stockholm", idle.state.value.exit.city)
+    }
+
+    @Test
     fun fatalErrorsShowAtOnce() = runTest(dispatcher) {
         core.status.value = status(connecting(ConnectErrorCode.UdpHandshakeFailed))
         val vm = viewModel()
@@ -129,6 +175,21 @@ class ConnectViewModelTest {
         vm.apply(ErrorFix.UseFastestRelay)
         runCurrent()
         assertEquals(RelaySelector.Any, core.settings.value?.relay)
+    }
+
+    @Test
+    fun aFailedFixShowsItsCodeOnce() = runTest(dispatcher) {
+        val before = Settings(exit = ExitSelector.Country("se"))
+        core.settings.value = before
+        core.failures[Request.UpdateSettings(before.copy(exit = ExitSelector.Any).patchFrom(before))] = "configSaveError"
+        val vm = viewModel()
+        runCurrent()
+        vm.apply(ErrorFix.UseFastestExit)
+        runCurrent()
+        assertEquals("configSaveError", vm.errorCode)
+        assertEquals(before, core.settings.value)
+        vm.errorShown()
+        assertNull(vm.errorCode)
     }
 
     @Test

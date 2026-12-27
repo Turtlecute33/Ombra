@@ -76,14 +76,17 @@ object VpnNotifications {
     /** Shown when a start that asks for a tunnel finds no core. Tapping it connects again from the app. */
     fun showCannotStart(context: Context) = showAlert(context, R.string.notification_cannot_start)
 
+    /** Shown when a tile or shortcut connect finds no account. Tapping it opens the app, which then asks for the login. */
+    fun showLoginNeeded(context: Context) = showAlert(context, R.string.notification_login_needed, action = null)
+
     /** The start works again, so an alert that asks for an action says nothing true. */
     fun clearAlert(context: Context) = context.getSystemService(NotificationManager::class.java).cancel(ALERT_ID)
 
-    private fun showAlert(context: Context, text: Int) {
+    private fun showAlert(context: Context, text: Int, action: String? = OmbraVpnService.ACTION_CONNECT) {
         if (!canNotify(context)) return
         val notification = base(context, CHANNEL_ALERTS, R.string.app_name)
             .setContentText(context.getString(text))
-            .setContentIntent(openApp(context, OmbraVpnService.ACTION_CONNECT))
+            .setContentIntent(openApp(context, action))
             .setAutoCancel(true)
             .build()
         context.getSystemService(NotificationManager::class.java).notify(ALERT_ID, notification)
