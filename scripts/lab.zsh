@@ -3,13 +3,22 @@
 # delay on the loopback interface) and compares two builds. The labs are ignored tests of the core, so nothing of
 # them is in the app. Never downloads: the toolchain and the crates must be there (cargo fetch --locked).
 #
-#   scripts/lab.zsh run [-d] <test filter>                 one build: the working tree
-#   scripts/lab.zsh ab [-d] <git ref> <rounds> <filter>... two builds in turn (ref, tree, tree, ref, ...), then compare
-#   scripts/lab.zsh compare <base file> <new file>         the table for two files of lab output
+#   scripts/lab.zsh run [-d] [-r] <test filter>                 one build: the working tree
+#   scripts/lab.zsh ab [-d] [-r] <git ref> <rounds> <filter>... two builds in turn (ref, tree, tree, ref, ...), then compare
+#   scripts/lab.zsh compare <base file> <new file>             the table for two files of lab output
+#   scripts/lab.zsh relay <ssh target> [address]               put the far end of -r on a server with Docker, or update it
 #
 # -d: on the Android device of ANDROID_SERIAL (a phone, or an emulator of the same ABI) in place of this Mac: the real
 #     CPU and the Linux UDP path (GSO, GRO), no radio and no real relay. The test binary goes to /data/local/tmp, runs
 #     with adb shell and is removed at the end. The script installs nothing and does not touch the app or its data.
+# -r: the relay and the exit run on another machine of the LAN (rust/lab-relay, the far end of "relay") in place of this
+#     process, so the packets go through a real interface, for example Wi-Fi. Only for lab::bench. The loopback
+#     interface has less noise: use -r for what it cannot show (the queue of the interface, the radio), with 5 or more
+#     rounds. With -d the VPN of the phone must be off. docs/research/measure.md has the method.
+# relay: copies rust/lab-relay, rust/quinn-proto and src/test_relay/exit.rs to ~/docker/ombra-lab on the server, and
+#     builds and starts the container there. The server downloads the crates of Cargo.lock for the build. address is
+#     the address of the server in the LAN (default: the host of the ssh target). The container listens only there,
+#     on UDP port 47810. The address and the key are in build/lab-relay: the exit answers only a client with this key.
 # ab: the ref is built in a temporary worktree with the lab files of the working tree, so that both sides are measured
 #     in the same way. This fails when the ref does not have the functions that the lab files call.
 # compare: for each case, phase and number, the median and the range of each side and the change of the median.
@@ -18,18 +27,23 @@
 #
 # The filter is a test name such as lab::bench::bench_padding or lab::lab_slow_uplink. LAB_REPEATS, LAB_SECS, LAB_CASES,
 # LAB_SEED and LAB_CLIENT_CPU go to the tests (see the two source files). LAB_COOL=<s> waits between the
-# runs on a device, so that it cools. The numbers are estimates for one machine.
+# runs on a device, so that it cools. LAB_FEATURES is the cargo features of the working tree (for example
+# connected-udp or phone), and LAB_BASE_FEATURES those of the ref of "ab": with the ref HEAD, "ab" then compares a
+# build with a feature and a build without it. The numbers are estimates for one machine.
 set -euo pipefail
 
-readonly REPO_DIR=${0:A:h:h}
+readonly SELF=${0:A} REPO_DIR=${0:A:h:h}
 readonly CRATE=rust/obscura-core
 # Not the target dir of scripts/build-rust.zsh: other rustflags there would build each crate again at each switch.
 readonly TARGET_ROOT=$REPO_DIR/build/lab-target
 readonly DEVICE_DIR=/data/local/tmp/ombra-lab
 readonly NDK_VERSION=${NDK_VERSION:-28.0.13004108}
 readonly SDK_DIR=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
-readonly -a LAB_FILES=(src/lab.rs src/lab src/test_relay.rs)
-readonly -a LAB_ENV=(LAB_REPEATS LAB_SECS LAB_CASES LAB_SEED LAB_CLIENT_CPU LAB_LOG LAB_RELAY_BBR)
+readonly -a LAB_FILES=(src/lab.rs src/lab src/test_relay.rs src/test_relay)
+readonly -a LAB_ENV=(LAB_REPEATS LAB_SECS LAB_CASES LAB_SEED LAB_CLIENT_CPU LAB_LOG LAB_RELAY_BBR LAB_RELAY LAB_RELAY_KEY LAB_IFACE)
+# The far end of -r: its address with the port, and its key (written by "relay").
+readonly RELAY_FILE=$REPO_DIR/build/lab-relay
+readonly RELAY_PORT=47810
 
 die() { print -u2 -- "error: $*"; exit 1 }
 
@@ -41,11 +55,13 @@ cleanup() {
   fi
   if (( device )); then adb shell "rm -rf $DEVICE_DIR" || true; fi
 }
-usage() { sed -n '2,21p' $0 | cut -c3-; exit 2 }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { print substr($0, 3) }' $SELF; exit 2 }
 
 # Builds the test binary of the crate in $1 into the target dir $2 and prints its path. $3: 1 for Android.
+# $4: cargo features.
 build() {
   local tree=$1 target=$2 device=$3 exe
+  local -a features=(${4:+--features $4})
   local -a cargo=(cargo test)
   if (( device )); then
     export ANDROID_NDK_HOME=$SDK_DIR/ndk/$NDK_VERSION
@@ -53,7 +69,7 @@ build() {
     cargo=(cargo ndk -t arm64-v8a -P 35 test)
   fi
   # rust-toolchain.toml and .cargo/config.toml are read from the working dir. rustup must not install a toolchain.
-  (cd $tree/$CRATE && RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR=$target $cargo --release --lib --no-run --frozen) &>$target.log \
+  (cd $tree/$CRATE && RUSTUP_AUTO_INSTALL=0 CARGO_TARGET_DIR=$target $cargo --release --lib --no-run --frozen $features) &>$target.log \
     || { tail -30 $target.log >&2; die "the build of $tree failed (log: $target.log)" }
   # The newest test binary: cargo-ndk does not pass on the JSON messages of cargo that name it.
   setopt local_options extended_glob
@@ -140,14 +156,27 @@ compare() {
 (( $# )) || usage
 readonly command=$1; shift
 device=0
-if [[ ${1:-} == -d ]]; then device=1; shift; fi
+while [[ ${1:-} == -[dr] ]]; do
+  if [[ $1 == -d ]]; then
+    device=1
+  else
+    { IFS= read -r LAB_RELAY && IFS= read -r LAB_RELAY_KEY } 2>/dev/null <$RELAY_FILE \
+      || die "no far end: run '$SELF relay <ssh target>' first"
+  fi
+  shift
+done
+# On this Mac the socket of the client is bound to the interface of the route to the far end, as the Mac daemon binds
+# its socket. Only such a socket gets a peer (connected-udp).
+if [[ -n ${LAB_RELAY:-} ]] && (( ! device )); then
+  : ${LAB_IFACE:=$(route -n get ${LAB_RELAY%:*} | awk '$1 == "interface:" { print $2 }')}
+fi
 readonly side=${${device:#0}:+device}
 mkdir -p $TARGET_ROOT
 
 case $command in
   run)
     (( $# == 1 )) || usage
-    exe=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device)
+    exe=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device "${LAB_FEATURES:-}")
     if (( device )); then
       trap cleanup EXIT; trap 'cleanup; exit 130' INT TERM HUP
       push $exe new; exe=new
@@ -168,9 +197,9 @@ case $command in
     # lab/bench.rs uses the TUN code of the app on Android.
     sed -i '' 's/^mod tunnel;$/pub(crate) mod tunnel;/' $work/base/$CRATE/src/android/mod.rs
     print -u2 -- "==> build $ref"
-    base=$(build $work/base $TARGET_ROOT/base-${side:-host} $device)
+    base=$(build $work/base $TARGET_ROOT/base-${side:-host} $device "${LAB_BASE_FEATURES:-}")
     print -u2 -- "==> build the working tree"
-    new=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device)
+    new=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device "${LAB_FEATURES:-}")
     if (( device )); then
       push $base base; push $new new
       base=base new=new
@@ -198,6 +227,31 @@ case $command in
   compare)
     (( $# == 2 )) || usage
     compare $1 $2
+    ;;
+  relay)
+    (( $# >= 1 && $# <= 2 )) || usage
+    readonly target=$1 address=${2:-${1#*@}}
+    [[ $address == <->.<->.<->.<-> ]] || die "give the address of the server in the LAN as the second word"
+    # The key of the last time stays, so that a client with the old file still works.
+    key=
+    if [[ -r $RELAY_FILE ]]; then { read -r && IFS= read -r key } <$RELAY_FILE; fi
+    [[ -n $key ]] || key=$(openssl rand -hex 32)
+    (umask 077; print -r -l -- $address:$RELAY_PORT $key >$RELAY_FILE)
+    # The folder of the server: the two Docker files, the key, and the three source parts under src/.
+    readonly work=$(mktemp -d)
+    trap 'rm -rf $work' EXIT; trap 'rm -rf $work; exit 130' INT TERM HUP
+    mkdir -p $work/src/lab-relay $work/src/obscura-core/src/test_relay
+    cp $REPO_DIR/rust/lab-relay/{compose.yaml,Dockerfile,.dockerignore} $work
+    cp -R $REPO_DIR/rust/lab-relay/{Cargo.toml,Cargo.lock,rust-toolchain.toml,src} $work/src/lab-relay
+    cp -R $REPO_DIR/rust/quinn-proto $work/src
+    cp $REPO_DIR/$CRATE/src/test_relay/exit.rs $work/src/obscura-core/src/test_relay
+    (umask 077; print -r -l -- LAB_RELAY_KEY=$key LAB_RELAY_ADDRESS=$address >$work/.env)
+    # One SSH connection. The key is in the archive, not in an argument.
+    COPYFILE_DISABLE=1 tar --no-xattrs -C $work -czf - . | ssh $target 'set -e; umask 077
+      mkdir -p ~/docker/ombra-lab; cd ~/docker/ombra-lab; rm -rf src; tar -xzf -
+      docker compose up -d --build --quiet-pull; docker compose ps
+      echo "server: $(uname -m), $(nproc) CPUs"'
+    print -- "the far end is $address:$RELAY_PORT (UDP). Use it with: $SELF run -r lab::bench::bench_padding"
     ;;
   *) usage ;;
 esac

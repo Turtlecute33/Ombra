@@ -1,0 +1,26 @@
+# The far end of the LAN lab of Ombra (rust/lab-relay in the Ombra repo). "scripts/lab.zsh relay" on the Mac puts this
+# folder on the server and starts it. .env has LAB_RELAY_KEY and LAB_RELAY_ADDRESS.
+name: ombra-lab
+
+services:
+  relay:
+    build: .
+    image: ombra-lab-relay:local
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 512m
+    # No CPU limit: a quota would stop the relay in the middle of a measurement. The program has three threads, as the
+    # relay of the labs on the loopback interface.
+    init: true
+    environment:
+      LAB_RELAY_KEY: ${LAB_RELAY_KEY:?}
+    ports:
+      # Only the address of the LAN, not each interface of the server.
+      - "${LAB_RELAY_ADDRESS:?}:47810:47810/udp"
+    logging:
+      driver: local
+      options: {max-size: 1m, max-file: "2"}

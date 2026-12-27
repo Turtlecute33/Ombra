@@ -69,6 +69,8 @@ Ombra/
     src/main/aidl/app/ombra/ipc/   IOmbraCore.aidl, IStateListener.aidl, IResultCallback.aidl
   rust/obscura-core/           Upstream rustlib, vendored, plus our patches (one git commit per patch)
   rust/quinn-proto/            quinn-proto 0.11.19 from crates.io with the patches Q1 to Q3 (rust/UPSTREAM.md)
+  rust/lab-relay/              The far end of the LAN lab: the relay and the exit of the test relay as one program,
+                               with its Dockerfile and compose.yaml (docs/research/measure.md)
   rust/UPSTREAM.md             Upstream commit, how to update, list of our patches
   scripts/build-rust.zsh       Builds libobscuravpn_client.so into app/src/main/jniLibs/arm64-v8a
   scripts/make-release-key.sh  Same pattern as Varco
@@ -76,6 +78,8 @@ Ombra/
   scripts/audit-rust.zsh       Checks the Rust crates against RustSec (cargo-deny), before each release tag
                                (the version of the copy in rust/quinn-proto in a second step)
   scripts/lab.zsh              Runs the labs of the core on this Mac or on a phone, and compares two builds
+  scripts/bench.zsh            Measures the installed app on a real link against a far end on a server
+  scripts/probe/               The load program and the far end of scripts/bench.zsh (Go, standard library only)
   docs/DESIGN.md, docs/research/
   LICENSE (GPL-3.0 text), README.md
 ```
@@ -534,6 +538,13 @@ Android side:
   `scripts/lab.zsh run -d` it runs on a phone through adb, with the real TUN reader and writer on a socket
   pair; `scripts/lab.zsh ab` runs two builds in turn and compares them. Method and results:
   `docs/research/lab-2026-12.md`.
+- LAN lab: the CPU lab with its relay and exit on another machine of the LAN (`rust/lab-relay`, a Docker
+  container), so that the packets go through a real interface: `scripts/lab.zsh run -r` and `ab -r`. It has
+  no real relay, no TUN of the VPN service and no utun.
+- Real link: `scripts/bench.zsh` measures the installed app through the real relay against a far end on a
+  server of the owner (`scripts/probe`), with two states of the app in turn. Only the owner runs it. It is
+  the last check, for large effects.
+- Which of the three tools to use, and the rules of a comparison: `docs/research/measure.md`.
 - Kotlin JVM unit tests: JSON models against the sample JSON in `docs/research/rust-ffi.md`,
   `AccountNumber` (Verhoeff), settings serialization, sanitizer, state reducers.
 - Contract: the Rust test `kotlin_contract_test.rs` writes `app/src/test/resources/core-contract.json`

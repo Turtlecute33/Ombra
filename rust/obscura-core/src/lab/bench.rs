@@ -17,6 +17,12 @@
 //! ms, the uplink and the downlink in Mbit/s, the buffer in ms. The loopback interface has almost no round-trip time, and
 //! the ACK timer of quinn and the coalescer follow it. `LAB_BURST=n` sends n units at the same time at a fixed rate, as
 //! a real download comes in bursts.
+//! `LAB_RELAY=ip:port` with `LAB_RELAY_KEY` (64 hex digits) uses the relay and the exit of `rust/lab-relay` on another
+//! machine, in place of those in this process: the packets then go through a real interface, for example Wi-Fi.
+//! `scripts/lab.zsh` sets both with `-r`. The bytes of an upload are then those of the units with a reply, not those
+//! that the exit counted, and `LAB_PATH` does not work: make the link on the router.
+//! `LAB_IFACE=en0` (macOS) binds the socket of the client to that interface, as the Mac daemon does. Only a socket with
+//! an interface gets a peer on the network (`connected-udp`). `scripts/lab.zsh` sets it with `-r`.
 //! `LAB_CLIENT_CPU=n` (Linux, Android) keeps the client thread on CPU n and the other threads off it: on a phone with
 //! fast and slow cores the CPU time of the same work changes with the core.
 //! The numbers are estimates for one machine: compare builds on the same machine, with the runs in turn. The CPU
@@ -34,10 +40,13 @@ use uuid::Uuid;
 
 use super::{Link, Metrics, PACKET_SIZE, PING_ID, ShapedPath, echo, env_number, marked_echo, print_metrics, print_summary, repeats, reply_id_seq};
 use crate::constants::DEFAULT_RELAY_SNI;
-use crate::net::{RelayEndpoint, new_quic, new_udp};
+use crate::net::{NetworkInterface, RelayEndpoint, new_quic, new_udp};
 use crate::quic_tuning::{MtuPolicy, QuicTuning, ack_frequency_enabled};
 use crate::quicwg::{QuicWgConn, QuicWgConnHandshaking, QuicWgConnPacketSender};
+use crate::test_relay::exit::SeededKeys;
 use crate::test_relay::{BURST_MARKER, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, SILENT_MARKER, TestRelay, UPLOAD_MARKER};
+use boringtun::x25519::StaticSecret;
+use std::net::SocketAddr;
 
 const FLOW_ID: u16 = 1;
 /// The kernel queue of a TUN interface holds 500 packets and drops the next ones.
@@ -70,6 +79,8 @@ struct Load {
 #[derive(Default)]
 struct Counts {
     rx_bytes: u64,
+    /// Units whose reply came.
+    replies: u64,
     /// Requests that the queue of the TUN stand-in did not take.
     tx_drops: u64,
     lost_units: u64,
@@ -231,6 +242,7 @@ impl App {
                 self.on_loss(position as u64, self.open[position].1);
             }
             self.open.drain(..=position);
+            self.count.replies += 1;
             self.last_reply = Instant::now();
             let growth = if self.slow_start { 1.0 } else { 1.0 / self.window };
             self.window = (self.window + growth).min(MAX_WINDOW);
@@ -467,13 +479,36 @@ fn lab_path() -> Option<Link> {
     Some(link)
 }
 
-/// A tunnel in Stealth mode on the loopback interface: the client on one worker thread, the relay on three.
+/// The interface of `LAB_IFACE`.
+fn lab_interface() -> Option<NetworkInterface> {
+    let name = std::env::var("LAB_IFACE").ok()?;
+    let c_name = std::ffi::CString::new(name.as_str()).expect("LAB_IFACE");
+    // SAFETY: the name is a C string that lives longer than the call.
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    Some(NetworkInterface {
+        name,
+        index: index.try_into().expect("LAB_IFACE is not an interface"),
+        network_handle: 0,
+        mtu_hint: None,
+    })
+}
+
+/// The far end of `LAB_RELAY` and `LAB_RELAY_KEY`.
+fn remote_relay() -> Option<(SocketAddr, SeededKeys)> {
+    let addr = std::env::var("LAB_RELAY").ok()?.parse().expect("LAB_RELAY is ip:port");
+    let keys = SeededKeys::from_hex(&std::env::var("LAB_RELAY_KEY").unwrap_or_default()).expect("LAB_RELAY_KEY is 64 hex digits");
+    assert!(lab_path().is_none(), "LAB_PATH does not work with LAB_RELAY");
+    Some((addr, keys))
+}
+
+/// A tunnel in Stealth mode on the loopback interface: the client on one worker thread, the relay on three. With
+/// `LAB_RELAY` the relay is on another machine.
 struct Setup {
     conn: Arc<QuicWgConn>,
     /// The tunnel failed: its later numbers mean nothing.
     ended: Arc<AtomicBool>,
     tun: AppTun,
-    relay: TestRelay,
+    relay: Option<TestRelay>,
     _path: Option<ShapedPath>,
     client: Runtime,
     _endpoint: RelayEndpoint,
@@ -483,17 +518,28 @@ struct Setup {
 impl Setup {
     fn new(padding: bool) -> Self {
         let relay_runtime = runtime("lab-relay", 3, false);
-        let relay = relay_runtime.block_on(async { TestRelay::spawn() });
+        let remote = remote_relay();
+        let relay = remote.is_none().then(|| relay_runtime.block_on(async { TestRelay::spawn() }));
         let client = runtime("lab-client", 1, true);
-        let path = lab_path().map(|link| relay_runtime.block_on(async { ShapedPath::spawn(relay.addr, link, 1) }));
-        let addr = path.as_ref().map_or(relay.addr, |path| path.addr);
-        let (cert, key, exit_key) = (relay.cert.clone(), relay.client_secret_key(), relay.exit_public_key);
+        let path = relay
+            .as_ref()
+            .and_then(|relay| lab_path().map(|link| relay_runtime.block_on(async { ShapedPath::spawn(relay.addr, link, 1) })));
+        let (addr, cert, key, exit_key) = match (&remote, &relay) {
+            (Some((addr, keys)), _) => (*addr, keys.cert.clone(), StaticSecret::from(keys.client_secret), keys.exit_public()),
+            (None, Some(relay)) => (
+                path.as_ref().map_or(relay.addr, |path| path.addr),
+                relay.cert.clone(),
+                relay.client_secret_key(),
+                relay.exit_public_key,
+            ),
+            (None, None) => unreachable!(),
+        };
         let connect = async move {
-            let endpoint = new_quic(new_udp(None).unwrap(), None, false).unwrap();
+            let endpoint = new_quic(new_udp(lab_interface().as_ref()).unwrap(), None, false).unwrap();
             let tuning = QuicTuning { frame_padding: padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
             let handshaking = QuicWgConnHandshaking::start_quic("bench".into(), &endpoint, addr, cert, DEFAULT_RELAY_SNI, tuning)
                 .await
-                .unwrap();
+                .expect("no relay at this address with these keys (with LAB_RELAY: does the far end run, with the same key and the same version?)");
             let conn = QuicWgConn::connect(handshaking, key, exit_key, CLIENT_TUNNEL_IP, EXIT_TUNNEL_IP, Uuid::new_v4());
             (Arc::new(conn.await.unwrap()), endpoint)
         };
@@ -513,7 +559,7 @@ impl Setup {
             process_cpu: cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID),
             threads: thread_times(),
             quic: self.conn.quic_stats().unwrap(),
-            exit_rx_bytes: self.relay.exit_rx_bytes.load(Ordering::Relaxed),
+            exit_rx_bytes: self.relay.as_ref().map_or(0, |relay| relay.exit_rx_bytes.load(Ordering::Relaxed)),
         }
     }
 
@@ -537,7 +583,9 @@ impl Setup {
 
         let elapsed = (after.at - before.at).as_secs_f64();
         let data_bytes = match load.direction {
-            Direction::Up => after.exit_rx_bytes - before.exit_rx_bytes,
+            Direction::Up if self.relay.is_some() => after.exit_rx_bytes - before.exit_rx_bytes,
+            // The exit is on another machine: the full-size packets of the units that it answered.
+            Direction::Up => count.replies * 2 * PACKET_SIZE as u64,
             Direction::Down => count.rx_bytes,
         };
         let gb = data_bytes as f64 / 1e9;

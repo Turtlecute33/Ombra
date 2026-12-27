@@ -1,0 +1,35 @@
+# The far end of a lab on another machine (scripts/lab.zsh relay). It builds src/test_relay/exit.rs of the core alone:
+# the core itself needs the full desktop client of upstream on Linux. The versions are those of the core.
+[package]
+name = "ombra-lab-relay"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+bytes = "1"
+etherparse = "0.17.0"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8.5"
+ring = "0.17.14"
+tokio = { version = "1.44", features = ["io-util", "net", "rt-multi-thread", "time"] }
+
+[dependencies.boringtun]
+git = "https://github.com/Sovereign-Engineering/boringtun.git"
+package = "neptun"
+rev = "ff3b5555b5b1c4f85ae23d8d4aaf00bea2cd2bf0"
+
+[dependencies.obscuravpn-api]
+git = "https://github.com/Sovereign-Engineering/obscuravpn-api.git"
+rev = "e94483e7331b521d4d29ee7411a83e4adeffcc9d"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+
+# The copy of quinn-proto with the patches of the core, so that the far end has the QUIC code of the relay of the labs.
+[patch.crates-io]
+quinn-proto = { path = "../quinn-proto" }

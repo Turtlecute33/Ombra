@@ -2,42 +2,43 @@
 //! control protocol (they echo the protocol identifier and answer every op with OK) and a plain UDP port (the Speed
 //! mode), with a WireGuard exit behind them that answers pings, and a UDP path that drops datagrams. Also a
 //! stand-in for the tunnel commands of the API, and a logged-in client state that uses both.
+//!
+//! `exit.rs` has the QUIC server and the exit, without a use of the rest of the crate: `rust/lab-relay` builds that file
+//! alone as the far end of a lab on another machine.
+
+pub mod exit;
 
 use crate::client_state::{ClientState, ClientStateHandle};
 use crate::config::cached::{ConfigCached, Version};
 use crate::exit_selection::ExitSelector;
 use crate::hosting::HostingRules;
 use crate::manager::{TunnelArgs, TunnelMode};
-use crate::quicwg::{DEFAULT_UDP_PAYLOAD_SIZE, QUIC_IDLE_TIMEOUT, recv_message, send_message};
+use crate::quicwg::{DEFAULT_UDP_PAYLOAD_SIZE, QUIC_IDLE_TIMEOUT, send_message};
 use crate::relay_selection::RelaySelector;
 use crate::tokio::AbortOnDrop;
 use crate::wg_key_store::WgKeyStore;
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::Tunn;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use bytes::Bytes;
-use etherparse::{IcmpEchoHeader, Icmpv4Type, PacketBuilder, SlicedPacket, TransportSlice};
+use etherparse::PacketBuilder;
+pub use exit::{BURST_MARKER, DOWNLOAD_MARKER, SILENT_MARKER, UPLOAD_MARKER, echo_reply};
+use exit::{ExitBuffers, exit_answers, recv_client_message, self_signed_certificate};
 use ipnetwork::IpNetwork;
 use obscuravpn_api::cmd::ExitList;
-use obscuravpn_api::relay_protocol::{MessageCode, MessageContext, MessageHeader, RelayOpCode, RelayResponseCode};
+use obscuravpn_api::relay_protocol::{MessageCode, MessageContext, RelayOpCode, RelayResponseCode};
 use obscuravpn_api::types::{
     AccountId, AuthToken, CityCode, CountryCode, ObfuscatedTunnelConfig, OneExit, OneRelay, OneTunnel, TunnelConfig, TunnelStatus, WgClientConfig,
     WgPubkey, WgServerConfig,
 };
-use obscuravpn_api::wg_fragment::merge::{ReassembleResult, WgFragmentBuffer};
-use obscuravpn_api::wg_fragment::split::WgMessageFragmenter;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use quinn::{ConnectionId, ConnectionIdGenerator, EndpointConfig, rustls};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use quinn::rustls::pki_types::CertificateDer;
+use quinn::{EndpointConfig, rustls};
 use std::io;
-use std::iter::once;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::select;
 use tokio::time::{sleep, timeout};
@@ -45,6 +46,9 @@ use tokio_rustls::TlsAcceptor;
 
 pub const CLIENT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 75, 0, 2);
 pub const EXIT_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
+
+// `exit.rs` cannot use the crate, so it has these two numbers a second time.
+const _: () = assert!(exit::UDP_PAYLOAD_SIZE == DEFAULT_UDP_PAYLOAD_SIZE && exit::IDLE_TIMEOUT.as_secs() == QUIC_IDLE_TIMEOUT.as_secs());
 
 pub struct TestRelay {
     pub addr: SocketAddr,
@@ -81,54 +85,23 @@ impl TestRelay {
         let exit_secret_key: [u8; 32] = rand::random();
         let exit_public_key = PublicKey::from(&StaticSecret::from(exit_secret_key));
         let (cert, key) = self_signed_certificate();
-        let tls = |alpn: &[u8]| {
-            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key.clone_key())
-                .unwrap();
-            tls.alpn_protocols = vec![alpn.to_vec()];
-            tls
-        };
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls(b"h3")).unwrap()));
-        // Full-size answers of the exit fit one datagram from the start, as they do from a relay.
-        let mut transport_config = quinn::TransportConfig::default();
-        transport_config.initial_mtu(DEFAULT_UDP_PAYLOAD_SIZE);
-        // The congestion control of the real relay is not known. `LAB_RELAY_BBR=1` gives the test relay quinn's BBR in
-        // place of quinn's default (Cubic), to see that a result does not depend on the default.
-        if std::env::var("LAB_RELAY_BBR").is_ok_and(|value| value == "1") {
-            transport_config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        }
-        // As the client: quinn's default of 30 s ends an idle tunnel before its idle probe (55 s).
-        transport_config.max_idle_timeout(Some(QUIC_IDLE_TIMEOUT.try_into().unwrap()));
-        server_config.transport_config(Arc::new(transport_config));
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.cid_generator(|| Box::new(EightByteConnectionIds));
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let endpoint = quinn::Endpoint::new(endpoint_config, Some(server_config), socket, quinn::default_runtime().unwrap()).unwrap();
-        let addr = endpoint.local_addr().unwrap();
+        let addr = socket.local_addr().unwrap();
         let new_exit = move || Tunn::new(StaticSecret::from(exit_secret_key), client_public_key, None, None, rand::random(), None).unwrap();
         let lost_quic_answers = Arc::new(AtomicUsize::new(0));
-        let lost = lost_quic_answers.clone();
         let exit_rx_bytes = Arc::new(AtomicU64::new(0));
-        let received = exit_rx_bytes.clone();
-        let quic_server = AbortOnDrop::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                let (exit, lost, received) = (new_exit(), lost.clone(), received.clone());
-                tokio::spawn(async move {
-                    let Ok(connection) = incoming.await else { return };
-                    tokio::spawn(serve_exit(connection.clone(), exit, lost, received));
-                    let _ = serve_control_stream(&connection).await;
-                    connection.closed().await;
-                });
-            }
-        });
+        let quic_server = AbortOnDrop::spawn(exit::quic_server(
+            socket,
+            exit::tls_config(&cert, &key, b"h3"),
+            new_exit,
+            lost_quic_answers.clone(),
+            exit_rx_bytes.clone(),
+        ));
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let tcp_tls_addr = listener.local_addr().unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(tls(b"h2")));
+        let acceptor = TlsAcceptor::from(Arc::new(exit::tls_config(&cert, &key, b"h2")));
         let tcp_tls_counts = Arc::new(TcpTlsCounts::default());
         let counts = tcp_tls_counts.clone();
         let tcp_tls_server = AbortOnDrop::spawn(async move {
@@ -194,48 +167,6 @@ impl TestRelay {
     }
 }
 
-async fn serve_control_stream(connection: &quinn::Connection) -> io::Result<()> {
-    let (mut send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
-    let mut protocol_identifier = [0u8; 16];
-    recv.read_exact(&mut protocol_identifier).await.map_err(io::Error::other)?;
-    send.write_all(&protocol_identifier).await.map_err(io::Error::other)?;
-    loop {
-        // `recv_message` reads as the client, so a client op arrives as a response code: only the context matters.
-        let (_code, context_id, _arg) = recv_message(&mut recv).await?;
-        if context_id.client_initiated() {
-            send_message(&mut send, MessageCode::Response(RelayResponseCode::Ok), context_id, &[]).await?;
-        }
-    }
-}
-
-/// The exit behind the QUIC server. It drops the first `lost` answers. As a relay, it splits an answer that does not fit
-/// one datagram, for example after quinn lowered the MTU on loss.
-async fn serve_exit(connection: quinn::Connection, mut exit: Tunn, lost: Arc<AtomicUsize>, received: Arc<AtomicU64>) {
-    let mut fragments = WgFragmentBuffer::new(NonZeroU32::new(1000).unwrap(), 1540);
-    let mut fragmenter = WgMessageFragmenter::default();
-    let mut buffers = ExitBuffers::default();
-    while let Ok(datagram) = connection.read_datagram().await {
-        let wg_message = match fragments.reassemble(datagram) {
-            ReassembleResult::NotFragmented(wg_message) | ReassembleResult::Reassembled(wg_message) => wg_message,
-            ReassembleResult::UnmatchedFragment { .. } => continue,
-        };
-        let answers = exit_answers(&mut exit, &wg_message, &mut buffers);
-        received.store(buffers.ip_rx_bytes, Ordering::Relaxed);
-        for answer in answers {
-            if lost.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
-                let max_size = connection
-                    .max_datagram_size()
-                    .and_then(|size| u16::try_from(size).ok())
-                    .unwrap_or(u16::MAX);
-                let (first, second) = fragmenter.fragment(answer, max_size);
-                for datagram in once(first).chain(second) {
-                    let _ = connection.send_datagram(datagram);
-                }
-            }
-        }
-    }
-}
-
 /// The exit behind the relay port of a Speed mode tunnel. It answers the address that sent last, as a relay that
 /// follows a roaming client.
 async fn serve_udp_exit(socket: UdpSocket, mut exit: Tunn) {
@@ -280,60 +211,6 @@ async fn serve_tcp_tls(stream: tokio_rustls::server::TlsStream<TcpStream>, mut e
     }
 }
 
-/// One message from the client, read as the relay does: code, context and argument.
-async fn recv_client_message(read: &mut (impl AsyncRead + Unpin)) -> io::Result<([u8; 4], MessageContext, Vec<u8>)> {
-    let mut header = [0u8; 8];
-    read.read_exact(&mut header).await?;
-    let header = MessageHeader::from(header);
-    let mut code = [0u8; 4];
-    read.read_exact(&mut code).await?;
-    let mut arg = vec![0u8; header.payload_length_usize() - code.len()];
-    read.read_exact(&mut arg).await?;
-    Ok((code, header.context_id, arg))
-}
-
-/// The work buffers of one exit, and the bytes of the IP packets that it got. One allocation for the life of the exit:
-/// a new buffer of 64 KiB for each message made the exit slower than the client that the labs measure.
-struct ExitBuffers {
-    message: Vec<u8>,
-    reply: Vec<u8>,
-    ip_rx_bytes: u64,
-}
-
-impl Default for ExitBuffers {
-    fn default() -> Self {
-        Self { message: vec![0u8; usize::from(u16::MAX)], reply: vec![0u8; usize::from(u16::MAX)], ip_rx_bytes: 0 }
-    }
-}
-
-/// The WireGuard messages with which the exit answers `wg_message`: handshake messages and the replies to pings. Other
-/// packets are dropped.
-fn exit_answers(exit: &mut Tunn, wg_message: &[u8], buffers: &mut ExitBuffers) -> Vec<Bytes> {
-    let ExitBuffers { message, reply, ip_rx_bytes } = buffers;
-    // As the timer tick of a real peer: among other things, it resets the handshake rate limit once per second.
-    let _ = exit.update_timers(message);
-    let mut answers = Vec::new();
-    let mut input = wg_message;
-    loop {
-        match exit.decapsulate(None, input, message) {
-            TunnResult::WriteToNetwork(answer) => {
-                answers.push(Bytes::copy_from_slice(answer));
-                input = &[];
-            }
-            TunnResult::WriteToTunnelV4(packet, _) => {
-                *ip_rx_bytes += u64::try_from(packet.len()).unwrap();
-                for echo in echo_replies(packet) {
-                    if let TunnResult::WriteToNetwork(wg_reply) = exit.encapsulate(&echo, reply) {
-                        answers.push(Bytes::copy_from_slice(wg_reply));
-                    }
-                }
-                return answers;
-            }
-            _ => return answers,
-        }
-    }
-}
-
 /// An ICMP echo request of `size` bytes from the client to the exit.
 pub fn echo_request(seq: u16, size: usize) -> Vec<u8> {
     let builder = PacketBuilder::ipv4(CLIENT_TUNNEL_IP.octets(), EXIT_TUNNEL_IP.octets(), 64).icmpv4_echo_request(7, seq);
@@ -341,54 +218,6 @@ pub fn echo_request(seq: u16, size: usize) -> Vec<u8> {
     let mut packet = Vec::new();
     builder.write(&mut packet, &payload).unwrap();
     packet
-}
-
-/// The payload start of an echo request whose reply is 1280 bytes: a download in the speed lab (`lab.rs`).
-pub const DOWNLOAD_MARKER: &[u8] = b"DOWNLOAD";
-/// The payload start of an echo request whose reply has no payload, as the ACK of a TCP upload (`lab.rs`).
-pub const UPLOAD_MARKER: &[u8] = b"UPLOAD";
-/// The payload start of an echo request with many replies of 1280 bytes, each with the next sequence number. The two
-/// bytes after the marker are the number of replies: 2 is a download with one TCP ACK for two segments
-/// (`lab/bench.rs`), a large number is a stream that needs no packet from the client (`lab.rs`).
-pub const BURST_MARKER: &[u8] = b"BURST";
-/// The payload start of an echo request with no reply: the first of two upload segments that share one TCP ACK
-/// (`lab/bench.rs`).
-pub const SILENT_MARKER: &[u8] = b"SILENT";
-
-/// The answer to an ICMP echo request, or `None` for other packets. The reply has the payload of the request, except for
-/// the requests with a marker.
-pub fn echo_reply(request: &[u8]) -> Option<Vec<u8>> {
-    echo_replies(request).into_iter().next()
-}
-
-/// The answers to an ICMP echo request: one reply with the payload of the request, or what the marker at the start of
-/// the payload asks for. No answer for other packets.
-pub fn echo_replies(request: &[u8]) -> Vec<Vec<u8>> {
-    const FULL_SIZE: &[u8] = &[0u8; 1280 - 28];
-    let Ok(ip) = SlicedPacket::from_ip(request) else { return Vec::new() };
-    let (Some(etherparse::NetSlice::Ipv4(ipv4)), Some(TransportSlice::Icmpv4(icmp))) = (ip.net, ip.transport) else {
-        return Vec::new();
-    };
-    let Icmpv4Type::EchoRequest(IcmpEchoHeader { id, seq }) = icmp.icmp_type() else {
-        return Vec::new();
-    };
-    let (count, payload) = match icmp.payload() {
-        payload if payload.starts_with(SILENT_MARKER) => (0, FULL_SIZE),
-        [b'B', b'U', b'R', b'S', b'T', high, low, ..] => (u16::from_be_bytes([*high, *low]), FULL_SIZE),
-        payload if payload.starts_with(DOWNLOAD_MARKER) => (1, FULL_SIZE),
-        payload if payload.starts_with(UPLOAD_MARKER) => (1, &[][..]),
-        payload => (1, payload),
-    };
-    let header = ipv4.header();
-    let reply = |nth: u16| {
-        let mut reply = Vec::new();
-        PacketBuilder::ipv4(header.destination(), header.source(), 64)
-            .icmpv4_echo_reply(id, seq.wrapping_add(nth))
-            .write(&mut reply, payload)
-            .ok()?;
-        Some(reply)
-    };
-    (0..count).filter_map(reply).collect()
 }
 
 /// A QUIC server without the relay protocol, to test quinn alone. A datagram that starts with `B` and a big-endian
@@ -437,22 +266,6 @@ impl BurstServer {
             }
         });
         Self { addr, cert, _server: server }
-    }
-}
-
-struct EightByteConnectionIds;
-
-impl ConnectionIdGenerator for EightByteConnectionIds {
-    fn generate_cid(&mut self) -> ConnectionId {
-        ConnectionId::new(&rand::random::<[u8; 8]>())
-    }
-
-    fn cid_len(&self) -> usize {
-        8
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
     }
 }
 
@@ -864,35 +677,18 @@ pub async fn wait_until(what: &str, condition: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
-/// A self-signed Ed25519 certificate. The crate has no certificate generator, so the DER is written by hand.
-fn self_signed_certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-    let ed25519 = der(0x30, &[&der(0x06, &[&[0x2b, 0x65, 0x70]])]);
-    let common_name = der(0x30, &[&der(0x06, &[&[0x55, 0x04, 0x03]]), &der(0x0c, &[b"relay.test"])]);
-    let name = der(0x30, &[&der(0x31, &[&common_name])]);
-    let validity = der(0x30, &[&der(0x17, &[b"250101000000Z"]), &der(0x17, &[b"491231235959Z"])]);
-    let public_key = der(0x30, &[&ed25519, &der(0x03, &[&[0], key_pair.public_key().as_ref()])]);
-    let version_3 = der(0xa0, &[&der(0x02, &[&[2]])]);
-    let serial = der(0x02, &[&[1]]);
-    let tbs = der(0x30, &[&version_3, &serial, &ed25519, &name, &validity, &name, &public_key]);
-    let signature = key_pair.sign(&tbs);
-    let cert = der(0x30, &[&tbs, &ed25519, &der(0x03, &[&[0], signature.as_ref()])]);
-    (CertificateDer::from(cert), PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()).into())
-}
-
-fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
-    let content = parts.concat();
-    let mut encoded = vec![tag];
-    // DER needs the shortest length form.
-    match u8::try_from(content.len()) {
-        Ok(len) if len < 0x80 => encoded.push(len),
-        Ok(len) => encoded.extend_from_slice(&[0x81, len]),
-        Err(_) => {
-            let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
-            encoded.extend_from_slice(&[0x82, high, low]);
-        }
-    }
-    encoded.extend_from_slice(&content);
-    encoded
+#[test]
+fn a_seed_gives_the_same_keys_each_time() {
+    use exit::SeededKeys;
+    let keys = |digits: &str| SeededKeys::from_hex(&digits.repeat(32)).unwrap();
+    let (first, second, other) = (keys("ab"), keys("ab"), keys("cd"));
+    assert_eq!(first.cert, second.cert);
+    assert_eq!((first.client_secret, first.exit_secret), (second.client_secret, second.exit_secret));
+    assert_ne!(first.cert, other.cert);
+    assert_ne!(first.client_secret, other.client_secret);
+    assert_ne!(first.client_secret, first.exit_secret);
+    // rustls takes the key and the certificate that came from the seed.
+    exit::tls_config(&first.cert, &first.tls_key, b"h3");
+    assert!(SeededKeys::from_hex("ab").is_none());
+    assert!(SeededKeys::from_hex(&"xy".repeat(32)).is_none());
 }
