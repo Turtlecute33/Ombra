@@ -3986,6 +3986,34 @@ fn min_mtu_limits_application_loss_probes() {
     pair.drive();
 }
 
+/// Ombra patch Q6 (rust/UPSTREAM.md). Without `send_ecn`, no packet of the endpoint has an ECN mark, from the first
+/// packet of the handshake on. The other side keeps its marks.
+#[test]
+fn without_send_ecn_no_packet_has_an_ecn_mark() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.send_ecn(false);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(config);
+    let (mut from_client, mut marked_by_server) = (0, 0);
+    // `step` takes the packets that each side made. Look at them before that: those of the server on their way in.
+    loop {
+        marked_by_server += pair.client.inbound.iter().filter(|(_, ecn, _)| ecn.is_some()).count();
+        pair.client.drive(pair.time, pair.server.addr);
+        for (transmit, _) in &pair.client.outbound {
+            assert_eq!(transmit.ecn, None);
+            from_client += 1;
+        }
+        if !pair.step() {
+            break;
+        }
+    }
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+    assert!(from_client > 2 && marked_by_server > 0);
+}
+
 /// Ombra patch Q5 (rust/UPSTREAM.md). The buffer of a loss probe has the minimum MTU. With `pad_to_mtu`, a probe that holds
 /// only a PING must fill it: before, it went out with its real size of some 10 bytes.
 #[test]

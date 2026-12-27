@@ -118,6 +118,9 @@ pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
+    /// Ombra patch Q7 (rust/UPSTREAM.md): the datagrams that each full buffer dropped, for `ConnectionStats`.
+    pub(super) dropped_incoming: u64,
+    pub(super) dropped_outgoing: u64,
 }
 
 impl DatagramState {
@@ -145,6 +148,7 @@ impl DatagramState {
         while self.incoming.memory_used() + size_with_overhead > window {
             debug!("dropping stale datagram");
             self.recv();
+            self.dropped_incoming += 1;
         }
 
         self.incoming.push_back(datagram);
@@ -157,6 +161,7 @@ impl DatagramState {
                 break;
             };
             trace!(len = prev.data.len(), "dropping outgoing datagram");
+            self.dropped_outgoing += 1;
         }
     }
 
@@ -280,6 +285,23 @@ mod tests {
         assert_eq!(state.outgoing.queue.len(), 1);
         assert_eq!(state.outgoing.queue[0].data.len(), 2);
         assert_eq!(state.outgoing.payload_bytes, 2);
+    }
+
+    /// Ombra patch Q7: each datagram that a full buffer drops is counted.
+    #[test]
+    fn dropped_datagrams_are_counted() {
+        let datagram = || Datagram { data: Bytes::from_static(b"1234") };
+        let room_for_two = 2 * (4 + size_of::<Datagram>());
+        let mut state = DatagramState::default();
+        for _ in 0..5 {
+            state.make_space_for(4, room_for_two);
+            state.outgoing.push_back(datagram());
+        }
+        assert_eq!((state.outgoing.queue.len(), state.dropped_outgoing), (2, 3));
+        for _ in 0..5 {
+            state.received(datagram(), &Some(room_for_two)).unwrap();
+        }
+        assert_eq!((state.incoming.queue.len(), state.dropped_incoming), (2, 3));
     }
 
     #[test]

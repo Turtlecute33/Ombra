@@ -41,6 +41,7 @@ pub struct TransportConfig {
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) local_ack_eliciting_threshold: u64,
+    pub(crate) send_ecn: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
@@ -250,6 +251,17 @@ impl TransportConfig {
         self
     }
 
+    /// Ombra patch Q6 (rust/UPSTREAM.md). Whether the packets of this endpoint have the ECN mark ECT(0), as
+    /// quinn always sends them until the peer does not report the marks. With `false`, each packet is Not-ECT.
+    ///
+    /// A queue with ECN changes the mark of an ECT packet in place of a drop. For a tunnel whose congestion
+    /// controller does not slow down at such a mark, and whose inner flows cannot see it, the queue then has no
+    /// way to slow the traffic down.
+    pub fn send_ecn(&mut self, value: bool) -> &mut Self {
+        self.send_ecn = value;
+        self
+    }
+
     /// Specifies the ACK frequency config (see [`AckFrequencyConfig`] for details)
     ///
     /// The provided configuration will be ignored if the peer does not support the acknowledgement
@@ -400,6 +412,7 @@ impl Default for TransportConfig {
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             local_ack_eliciting_threshold: 1,
+            send_ecn: true,
             ack_frequency_config: None,
 
             persistent_congestion_threshold: 3,
@@ -438,6 +451,7 @@ impl fmt::Debug for TransportConfig {
             mtu_discovery_config,
             pad_to_mtu,
             local_ack_eliciting_threshold,
+            send_ecn,
             ack_frequency_config,
             persistent_congestion_threshold,
             keep_alive_interval,
@@ -471,6 +485,7 @@ impl fmt::Debug for TransportConfig {
                 "local_ack_eliciting_threshold",
                 local_ack_eliciting_threshold,
             )
+            .field("send_ecn", send_ecn)
             .field("ack_frequency_config", ack_frequency_config)
             .field(
                 "persistent_congestion_threshold",

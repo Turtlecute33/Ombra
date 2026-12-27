@@ -173,4 +173,10 @@ pub struct ConnectionStats {
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
     pub path: PathStats,
+    /// Ombra patch Q7 (rust/UPSTREAM.md). Application datagrams that the full send buffer dropped before they were
+    /// sent (`datagram_send_buffer_size`, the oldest first)
+    pub dropped_tx_datagrams: u64,
+    /// Ombra patch Q7. Received application datagrams that the full receive buffer dropped before the application
+    /// read them (`datagram_receive_buffer_size`, the oldest first)
+    pub dropped_rx_datagrams: u64,
 }

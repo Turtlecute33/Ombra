@@ -1301,6 +1301,9 @@ impl Connection {
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        // Ombra patch Q7
+        stats.dropped_tx_datagrams = self.datagrams.dropped_outgoing;
+        stats.dropped_rx_datagrams = self.datagrams.dropped_incoming;
 
         stats
     }
@@ -3110,6 +3113,8 @@ impl Connection {
                 &self.config,
             )
         };
+        // Ombra patch Q6: a new path does not start to send ECN marks again.
+        new_path.sending_ecn &= self.config.send_ecn;
         new_path.challenge = Some(self.rng.random());
         new_path.challenge_pending = true;
         let prev_pto = self.pto(SpaceId::Data);
