@@ -20,6 +20,10 @@ const ABANDON_GRACE_PERIOD: Duration = Duration::from_secs(1);
 /// How long the race with the MTU floor waits for a first relay before it races the same relays without the floor.
 const MTU_FLOOR_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// When 5 relays answered only the race without the MTU floor, the race waits this long for an answer with the floor
+/// (Ombra patch P71). On a path that does not carry the floor, the first connect on a network is that much slower.
+const FLOOR_ANSWER_GRACE: Duration = Duration::from_millis(300);
+
 /// Many networks handle port 53 as DNS: they proxy it, limit its rate or queue it. The handshake RTT on port 53 is then
 /// the same as on the other ports, but bulk traffic collapses. On one Wi-Fi network, port 53 of a relay gave 3 to 5 Mbit/s
 /// upload with 0.6 to 3.9 s RTT, ports 443 and 50000 of the same relay 67 to 70 Mbit/s (Ombra patch P6). Port 53 wins
@@ -33,6 +37,23 @@ fn dns_port_penalty(port: u16) -> Duration {
 /// The RTT that the race compares.
 fn race_rtt(port: u16, rtt: Duration) -> Duration {
     rtt + dns_port_penalty(port)
+}
+
+/// One answer of the race: whether its handshake has the MTU floor, its port and its RTT.
+type Candidate = (bool, u16, Duration);
+
+/// Whether `new` takes the place of the best candidate. An answer with the MTU floor wins against one without it, then
+/// the lower RTT wins. The race without the floor starts when no relay answered in [`MTU_FLOOR_ANSWER_TIMEOUT`], and
+/// the first race goes on: after a slow start of the radio or a lost first packet, the same relay answers both. The
+/// RTT of the two is the same, so the answer without the floor often won. Such a tunnel splits each full-size packet
+/// after one loss burst, and it never moves to another network: a new connection there has the floor, so
+/// `Handover::decide` connects again in place of the move (review 2026-12-27).
+fn replaces_best(best: Candidate, new: Candidate) -> bool {
+    match (best.0, new.0) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => race_rtt(new.1, new.2) <= race_rtt(best.1, best.2),
+    }
 }
 
 /// The entry relays that may take part in the relay race (Ombra patch P1). Same JSON shape as `ExitSelector`.
@@ -113,8 +134,10 @@ const RACE_WITHOUT_ANSWER: Duration = Duration::from_secs(20);
 pub struct RelayHandshakeRace {
     tasks: JoinSet<RaceResult>,
     /// The same race without the MTU floor, started when no relay answered the floor race in time (Ombra patch P4, B1
-    /// guard 1).
-    floor_fallback: Option<RaceSpec>,
+    /// guard 1), and the race with the floor, which starts again at that moment (Ombra patch P71).
+    floor_fallback: Option<(RaceSpec, RaceSpec)>,
+    /// The race without the floor runs, beside new handshakes with the floor.
+    floor_fallback_started: bool,
 }
 
 impl RelayHandshakeRace {
@@ -212,9 +235,12 @@ impl RelayHandshakeRace {
             };
             relays_connected_successfully.insert(relay.id.clone());
 
+            let new = (handshaking.mtu_floor(), port, rtt);
             let rejected = if best_candidate
                 .as_ref()
-                .is_some_and(|(_, best_port, best_rtt, _)| race_rtt(*best_port, *best_rtt) < race_rtt(port, rtt))
+                .is_some_and(|(_, best_port, best_rtt, best): &(OneRelay, u16, Duration, QuicWgConnHandshaking)| {
+                    !replaces_best((best.mtu_floor(), *best_port, *best_rtt), new)
+                })
             {
                 Some(handshaking)
             } else {
@@ -232,8 +258,14 @@ impl RelayHandshakeRace {
 
             if relays_connected_successfully.len() >= 5 {
                 // With the 5 unique relays we have a high probability of having a very good candidate. Waiting for more responses just slows down connection for very minimal benefit.
-                tracing::info!(message_id = "YeiNgo7k", "relay count limit reached",);
-                break;
+                // But not while only the race without the floor answered: the handshakes with the floor started again at
+                // the same moment, so on a path that carries them their answers are at most a moment behind (P71).
+                let waits_for_floor = self.floor_fallback_started && best_candidate.as_ref().is_some_and(|(_, _, _, best)| !best.mtu_floor());
+                if !waits_for_floor {
+                    tracing::info!(message_id = "YeiNgo7k", "relay count limit reached",);
+                    break;
+                }
+                deadline = deadline.min(Instant::now() + FLOOR_ANSWER_GRACE);
             }
         }
         let Some((relay, port, rtt, handshaking)) = best_candidate else {
@@ -252,13 +284,18 @@ impl RelayHandshakeRace {
         Ok((relay, handshaking))
     }
 
+    /// Starts the race without the floor, and new handshakes with the floor beside it. quinn sends the first packet of
+    /// a handshake again only after about 1 and 3 s, so after a radio that started late, the handshakes of the first
+    /// race answer a second after those without the floor, and the race ended before that (P71).
     fn start_floor_fallback(&mut self) {
-        if let Some(fallback) = self.floor_fallback.take() {
+        if let Some((without_floor, with_floor)) = self.floor_fallback.take() {
             tracing::info!(
                 message_id = "Zq5cTe1W",
                 "no relay answered with the MTU floor in time, racing again without it"
             );
-            fallback.spawn_handshakes(&mut self.tasks);
+            without_floor.spawn_handshakes(&mut self.tasks);
+            with_floor.spawn_handshakes(&mut self.tasks);
+            self.floor_fallback_started = true;
         }
     }
 }
@@ -336,10 +373,10 @@ pub fn race_relay_handshakes(
     let mut tasks = JoinSet::new();
     spec.spawn_handshakes(&mut tasks);
     let floor_fallback = match (use_tcp_tls, quic_tuning.mtu.fallback()) {
-        (false, Some(mtu)) => Some(RaceSpec { quic_tuning: QuicTuning { mtu, ..quic_tuning }, ..spec }),
+        (false, Some(mtu)) => Some((RaceSpec { quic_tuning: QuicTuning { mtu, ..quic_tuning }, ..spec.clone() }, spec)),
         _ => None,
     };
-    Ok(RelayHandshakeRace { tasks, floor_fallback })
+    Ok(RelayHandshakeRace { tasks, floor_fallback, floor_fallback_started: false })
 }
 
 #[cfg(test)]
@@ -412,6 +449,22 @@ mod tests {
         assert_eq!(race_rtt(443, ms(13)), ms(13));
     }
 
+    #[test]
+    fn an_answer_with_the_mtu_floor_wins_against_one_without_it() {
+        let ms = Duration::from_millis;
+        // The same relay answers both races with the same RTT, or the race without the floor is faster.
+        assert!(!replaces_best((true, 443, ms(40)), (false, 443, ms(40))));
+        assert!(!replaces_best((true, 443, ms(40)), (false, 443, ms(10))));
+        assert!(replaces_best((false, 443, ms(10)), (true, 443, ms(40))));
+        // Between two answers of the same kind the RTT decides, and the later one wins a tie, as before.
+        for floor in [true, false] {
+            assert!(replaces_best((floor, 443, ms(40)), (floor, 443, ms(40))));
+            assert!(replaces_best((floor, 443, ms(40)), (floor, 443, ms(39))));
+            assert!(!replaces_best((floor, 443, ms(40)), (floor, 443, ms(41))));
+            assert!(!replaces_best((floor, 443, ms(13)), (floor, 53, ms(13))));
+        }
+    }
+
     fn flags(json: serde_json::Value) -> FeatureFlags {
         serde_json::from_value(json).unwrap()
     }
@@ -463,6 +516,46 @@ mod tests {
         let (handshaking, elapsed) = race_with_the_floor(relay.listing(relay.addr)).await;
         assert!(handshaking.mtu_floor());
         assert!(elapsed < MTU_FLOOR_ANSWER_TIMEOUT);
+    }
+
+    /// A path that carries nothing for the first 2.3 s, as a radio that starts: the race without the floor has started
+    /// when the relay answers both, and the handshake with the floor must win.
+    #[tokio::test]
+    async fn a_late_answer_with_the_floor_wins_the_race() {
+        let relay = TestRelay::spawn();
+        let (path, open) = LossyPath::with_switch(relay.addr);
+        open.store(false, std::sync::atomic::Ordering::Relaxed);
+        let opener = spawn(async move {
+            tokio::time::sleep(MTU_FLOOR_ANSWER_TIMEOUT + Duration::from_millis(300)).await;
+            open.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let (handshaking, elapsed) = race_with_the_floor(relay.listing(path.addr)).await;
+        assert!(elapsed > MTU_FLOOR_ANSWER_TIMEOUT);
+        assert!(handshaking.mtu_floor());
+        opener.await.unwrap();
+    }
+
+    /// The radio starts 1.5 s after the connect, and 5 relays answer the race without the floor at once: the race waits
+    /// for the answers of the new handshakes with the floor, which left at the same moment.
+    #[tokio::test]
+    async fn with_five_relays_an_answer_with_the_floor_still_wins() {
+        use std::sync::atomic::Ordering;
+        let relays: Vec<TestRelay> = (0..5).map(|_| TestRelay::spawn()).collect();
+        let paths: Vec<_> = relays.iter().map(|relay| LossyPath::with_switch(relay.addr)).collect();
+        let listings: Vec<OneRelay> = relays.iter().zip(&paths).map(|(relay, (path, _))| relay.listing(path.addr)).collect();
+        let switches: Vec<_> = paths.iter().map(|(_, open)| open.clone()).collect();
+        switches.iter().for_each(|open| open.store(false, Ordering::Relaxed));
+        let opener = spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            switches.iter().for_each(|open| open.store(true, Ordering::Relaxed));
+        });
+        let tuning = QuicTuning { frame_padding: false, mtu: MtuPolicy::Floor, ack_frequency: false };
+        let started = Instant::now();
+        let race = race_relay_handshakes(None, &listings, DEFAULT_RELAY_SNI.into(), false, tuning, false, None).unwrap();
+        let (_, handshaking) = race.select().await.unwrap();
+        assert!(handshaking.mtu_floor());
+        assert!(started.elapsed() < MTU_FLOOR_ANSWER_TIMEOUT + Duration::from_millis(900), "{:?}", started.elapsed());
+        opener.await.unwrap();
     }
 
     /// Ombra patch P62: the socket gets its peer only when the loser of the race told its relay that it stops.

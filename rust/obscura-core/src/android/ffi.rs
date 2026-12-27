@@ -359,6 +359,8 @@ pub extern "C" fn Java_app_ombra_core_ffi_Native_wake(_env: JNIEnv, _: JClass, h
 pub extern "C" fn Java_app_ombra_core_ffi_Native_flushAndStopPersistedLog(_env: JNIEnv, _: JClass) {
     tracing::info!(message_id = "nR7wFqLm", "flushing and stopping log persistence on Java request");
     crate::logging::flush_and_stop_persisted_log();
+    // Java calls this when Diagnostics goes off, and at a logout: the detailed lines to logcat stop too (P70).
+    crate::logging::quiet_live_log();
 }
 
 // We'd need to use `getStackTrace` to get more information than this, but that

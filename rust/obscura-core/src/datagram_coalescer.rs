@@ -27,6 +27,11 @@
 //! in place of 17. With this rule, a queue on the uplink makes the round-trip time longer, and the wait with it, up to
 //! the 2 ms of before. As before, only the size of a message and the path set the wait, not what the message holds.
 //! Android keeps the 2 ms: the uplink of a phone is often slow.
+//!
+//! On Android, "a quiet moment" is 2 ms without a small message (Ombra patch P69). Before, a full-size message also
+//! ended the quiet moment, so during an upload each ping, DNS query, SYN and voice frame waited for the next full-size
+//! message or for the timer, and then went alone in its own packet, as it does without the wait. macOS has its own rule
+//! (P58), which was measured with the old meaning.
 
 use crate::MAC_CLIENT;
 use crate::tokio::AbortOnDrop;
@@ -88,16 +93,7 @@ impl DatagramCoalescer {
             batch.rtt = self.shared.conn.rtt();
         }
         let due_before = batch.due;
-        if batch.is_quiet(now) {
-            ready.extend(messages);
-            if !ready.is_empty() {
-                batch.last_out = Some(now);
-            }
-        } else {
-            for message in messages {
-                batch.push(message, room, now, &mut ready);
-            }
-        }
+        batch.accept(messages, room, now, &mut ready);
         // Sent while the batch is locked, so that the flush task cannot send older messages after these.
         send_datagrams(&self.shared.conn, ready);
         // The flush task waits for `batch_started` only when it saw no batch. With a batch before this send, it wakes
@@ -144,6 +140,8 @@ struct Batch {
     due: Option<Instant>,
     /// When a message last went out.
     last_out: Option<Instant>,
+    /// When a small message last went out (P69).
+    last_small_out: Option<Instant>,
     /// macOS (P58): the wait follows `rtt` and counts from `last_out`.
     follows_path: bool,
     /// The round-trip time to the relay. Read only with `follows_path`.
@@ -159,12 +157,25 @@ impl Batch {
         }
     }
 
-    /// Whether no message waits and none went out in the last 2 ms (macOS: in the last `delay`).
+    /// Whether no message waits and no small one went out in the last 2 ms (macOS: no message in the last `delay`).
     fn is_quiet(&self, now: Instant) -> bool {
-        self.messages.is_empty()
-            && self
-                .last_out
-                .is_none_or(|last_out| now.saturating_duration_since(last_out) >= self.delay())
+        let last_out = if self.follows_path { self.last_out } else { self.last_small_out };
+        self.messages.is_empty() && last_out.is_none_or(|last_out| now.saturating_duration_since(last_out) >= self.delay())
+    }
+
+    /// The messages of one `send` call: after a quiet moment all go out at once (P26), else each one goes through
+    /// [`Self::push`]. The messages that go out now are in `ready`, in order.
+    fn accept(&mut self, messages: impl IntoIterator<Item = Bytes>, room: usize, now: Instant, ready: &mut Messages) {
+        if !self.is_quiet(now) {
+            return messages.into_iter().for_each(|message| self.push(message, room, now, ready));
+        }
+        ready.extend(messages);
+        if !ready.is_empty() {
+            self.last_out = Some(now);
+        }
+        if ready.iter().any(|message| message.len() < SMALL_MESSAGE_SIZE) {
+            self.last_small_out = Some(now);
+        }
     }
 
     /// Adds `message` when it is not quiet, and moves the messages that go out now to `ready`, in order. `room` is
@@ -194,6 +205,9 @@ impl Batch {
     }
 
     fn take_all(&mut self, now: Instant, ready: &mut Messages) {
+        if !self.messages.is_empty() {
+            self.last_small_out = Some(now);
+        }
         ready.extend(self.messages.drain(..));
         self.size = 0;
         self.due = None;
@@ -216,9 +230,9 @@ mod tests {
         messages.iter().map(|message| message[0]).collect()
     }
 
-    /// A batch whose last message went out at `last_out`.
+    /// A batch whose last message, a small one, went out at `last_out`.
     fn busy_since(last_out: Instant) -> Batch {
-        Batch { last_out: Some(last_out), ..Batch::default() }
+        Batch { last_out: Some(last_out), last_small_out: Some(last_out), ..Batch::default() }
     }
 
     #[test]
@@ -294,6 +308,38 @@ mod tests {
 
         assert!(!batch.is_quiet(due + us(1999)), "still busy right after the batch went out");
         assert!(batch.is_quiet(due + MAX_DELAY), "quiet again");
+    }
+
+    /// Ombra patch P69: during an upload a lone small message goes at once, and small messages that follow closely
+    /// still share a packet.
+    #[test]
+    fn during_an_upload_a_small_message_after_a_quiet_moment_goes_at_once() {
+        let us = Duration::from_micros;
+        let start = Instant::now();
+        let mut batch = Batch::default();
+        let mut ready = Messages::new();
+        // Full-size messages each 300 us, as the calls of the TUN reader give them.
+        for step in 0..10 {
+            batch.accept([message(0, 1300)], ROOM_AT_1350, start + us(300 * step), &mut ready);
+        }
+        assert_eq!(ready.len(), 10);
+        assert!(batch.is_quiet(start + us(3000)), "no small message went out");
+        assert!(!Batch { follows_path: true, ..busy_since(start + us(2700)) }.is_quiet(start + us(3000)), "macOS");
+
+        // The first small message goes at once, in the middle of the upload. The next ones wait for each other.
+        ready.clear();
+        batch.accept([message(1, 100)], ROOM_AT_1350, start + us(3000), &mut ready);
+        assert_eq!(ids(&ready), [1]);
+        ready.clear();
+        assert!(!batch.is_quiet(start + us(3100)));
+        batch.accept([message(2, 100)], ROOM_AT_1350, start + us(3100), &mut ready);
+        batch.accept([message(3, 100)], ROOM_AT_1350, start + us(3200), &mut ready);
+        assert!(ready.is_empty());
+        // A full-size message takes them along, in order, and they count as small messages that went out.
+        batch.accept([message(4, 1300)], ROOM_AT_1350, start + us(3300), &mut ready);
+        assert_eq!(ids(&ready), [2, 3, 4]);
+        assert!(!batch.is_quiet(start + us(5200)));
+        assert!(batch.is_quiet(start + us(5300)));
     }
 
     #[test]

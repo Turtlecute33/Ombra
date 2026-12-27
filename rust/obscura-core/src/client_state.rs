@@ -12,6 +12,7 @@ use crate::manager::TunnelArgs;
 use crate::network_config::DnsContentBlock;
 use crate::tunnel_state::TargetState;
 use crate::udp_tunnel::{self, UdpTunnelClaims};
+use crate::wake_instant::WakeInstant;
 use crate::{config::ConfigHandle, config::ConfigKey, net::interface_mtu};
 use crate::{config::PinnedLocation, exit_selection::ExitSelectionState};
 use crate::{config::RotationReason, net::NetworkInterface, network_config::DnsConfig, quicwg::QuicWgConnHandshaking, wg_key_store::WgKeyStore};
@@ -52,6 +53,10 @@ impl NetworkInfo {
     }
 }
 
+/// The time without an API request after which the next request gets new connections (Ombra patch P73): the API server
+/// closes an idle connection after about 60 s.
+const API_CONNECTION_IDLE: Duration = Duration::from_secs(60);
+
 // A convenience wrapper to act as message receiver (reevaluate when https://rust-lang.github.io/rfcs//3519-arbitrary-self-types-v2.html is stable)
 #[derive(Clone)]
 pub struct ClientStateHandle(Arc<Sender<ClientState>>);
@@ -59,6 +64,8 @@ pub struct ClientStateHandle(Arc<Sender<ClientState>>);
 pub struct ClientState {
     this: WeakClientStateHandle,
     cached_api_client: Option<Arc<Client>>,
+    /// Until when the connections of `cached_api_client` can be open (Ombra patch P73).
+    api_connections_fresh_until: Option<WakeInstant>,
     config: ConfigHandle,
     exit_update_lock: Arc<tokio::sync::Mutex<()>>,
     mtu: Option<u16>,
@@ -111,6 +118,7 @@ impl ClientState {
                 this: WeakClientStateHandle(weak.clone()),
                 config,
                 cached_api_client: None,
+                api_connections_fresh_until: None,
                 wg_key_store,
                 mtu: None,
                 network_interface: None,
@@ -896,6 +904,18 @@ impl ClientStateHandle {
 
         self.change(|inner| {
             let account_id = inner.config.account_id.clone().ok_or(ApiError::NotLoggedIn)?;
+            // Ombra patch P73: a new client, with new connections, after a time without a request. The client keeps a
+            // connection for 90 s on a clock that stops while the system sleeps, and the API server closes it after
+            // about 60 s. After a sleep, when the close of the server did not reach the system, the first request of a
+            // connect went into such a connection and waited for its timeout of 10 s.
+            let now = WakeInstant::now();
+            if inner
+                .api_connections_fresh_until
+                .replace(now + API_CONNECTION_IDLE)
+                .is_some_and(|fresh_until| fresh_until < now)
+            {
+                inner.cached_api_client = None;
+            }
             if let Some(api_client) = inner.cached_api_client.clone() {
                 Ok((account_id, api_client))
             } else {
@@ -1474,6 +1494,12 @@ mod tests {
         client_state.forget_api_connections();
         request().await.unwrap();
         assert!(client_state.borrow().config().cached_auth_token.is_some());
+
+        // Ombra patch P73: the same after a time without a request, for example a sleep.
+        client_state.change(|inner| inner.api_connections_fresh_until = Some(WakeInstant::now()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        request().await.unwrap();
+        assert!(request().await.is_err(), "a request soon after another one uses the same connection");
     }
 
     #[test]

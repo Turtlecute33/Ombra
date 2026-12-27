@@ -23,6 +23,11 @@
 //! that the exit counted, and `LAB_PATH` does not work: make the link on the router.
 //! `LAB_IFACE=en0` (macOS) binds the socket of the client to that interface, as the Mac daemon does. Only a socket with
 //! an interface gets a peer on the network (`connected-udp`). `scripts/lab.zsh` sets it with `-r`.
+//! `LAB_ECN=1` keeps the ECN marks on the packets of the client (`quic_tuning.rs`, Ombra patch P66).
+//! `LAB_SNDBUF=n` sets the send buffer of the client socket to n bytes (the kernel doubles the number), and
+//! `LAB_REPLY_TIMEOUT_MS=n` is the time after which a unit without a reply is lost (default 250). Both are for a first
+//! hop that is the limit, for example an interface with a rate limit of `tc`: the packets then wait in the queue of the
+//! interface, as far as the send buffer permits, and the default timeout would hide a queue of more than 250 ms.
 //! `LAB_CLIENT_CPU=n` (Linux, Android) keeps the client thread on CPU n and the other threads off it: on a phone with
 //! fast and slow cores the CPU time of the same work changes with the core.
 //! The numbers are estimates for one machine: compare builds on the same machine, with the runs in turn. The CPU
@@ -52,7 +57,7 @@ const FLOW_ID: u16 = 1;
 /// The kernel queue of a TUN interface holds 500 packets and drops the next ones.
 const TUN_QUEUE: usize = 500;
 const WARM_UP: Duration = Duration::from_secs(2);
-/// A unit with no reply for this long is lost, with all units before it.
+/// A unit with no reply for this long is lost, with all units before it. `LAB_REPLY_TIMEOUT_MS` changes it.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 /// The largest window in units: 4096 full-size packets, as some MB of TCP windows.
 const MAX_WINDOW: f64 = 2048.0;
@@ -109,6 +114,7 @@ struct App {
     next_ping: Instant,
     ping_seq: u16,
     open_pings: VecDeque<(u16, Instant)>,
+    reply_timeout: Duration,
     count: Counts,
 }
 
@@ -137,6 +143,7 @@ impl App {
             next_ping: now,
             ping_seq: 0,
             open_pings: VecDeque::new(),
+            reply_timeout: env_number("LAB_REPLY_TIMEOUT_MS").map_or(REPLY_TIMEOUT, Duration::from_millis),
             count: Counts::default(),
         }
     }
@@ -164,7 +171,7 @@ impl App {
                 wake = wake.min(self.next_unit);
             }
             tun.receive(wake.saturating_duration_since(now), |packet| self.on_packet(packet));
-            if !self.open.is_empty() && self.last_reply.elapsed() > REPLY_TIMEOUT {
+            if !self.open.is_empty() && self.last_reply.elapsed() > self.reply_timeout {
                 self.on_loss(self.open.len() as u64, self.sent_units);
                 self.open.clear();
             }
@@ -467,6 +474,15 @@ struct Snapshot {
     exit_rx_bytes: u64,
 }
 
+/// A number of the connection stats by its name, read from their debug text: `scripts/lab.zsh ab` builds this file
+/// also with the quinn-proto of an older commit, which does not have each field. Not a number there: the comparison
+/// leaves it out.
+fn stat(stats: &quinn::ConnectionStats, name: &str) -> f64 {
+    let text = format!("{stats:?}");
+    let value = text.split(&format!("{name}: ")).nth(1).and_then(|rest| rest.split([',', ' ', '}']).next());
+    value.and_then(|number| number.parse().ok()).unwrap_or(f64::NAN)
+}
+
 /// The link of `LAB_PATH`.
 fn lab_path() -> Option<Link> {
     let text = std::env::var("LAB_PATH").ok()?;
@@ -535,7 +551,13 @@ impl Setup {
             (None, None) => unreachable!(),
         };
         let connect = async move {
-            let endpoint = new_quic(new_udp(lab_interface().as_ref()).unwrap(), None, false).unwrap();
+            let socket = new_udp(lab_interface().as_ref()).unwrap();
+            if let Some(bytes) = env_number("LAB_SNDBUF") {
+                let socket = socket2::SockRef::from(&socket);
+                socket.set_send_buffer_size(usize::try_from(bytes).unwrap()).unwrap();
+                println!("  send buffer of the client socket: {:?}", socket.send_buffer_size());
+            }
+            let endpoint = new_quic(socket, None, false).unwrap();
             let tuning = QuicTuning { frame_padding: padding, mtu: MtuPolicy::Floor, ack_frequency: ack_frequency_enabled() };
             let handshaking = QuicWgConnHandshaking::start_quic("bench".into(), &endpoint, addr, cert, DEFAULT_RELAY_SNI, tuning)
                 .await
@@ -619,6 +641,9 @@ impl Setup {
             ("udp_tx_per_syscall", per(tx.datagrams - tx_before.datagrams, tx.ios - tx_before.ios)),
             ("acks_tx_per_s", (after.quic.frame_tx.acks - before.quic.frame_tx.acks) as f64 / elapsed),
             ("quic_lost", (after.quic.path.lost_packets - before.quic.path.lost_packets) as f64),
+            // The messages that the two datagram queues of quinn dropped (quinn-proto patch Q7).
+            ("queue_drops_tx", stat(&after.quic, "dropped_tx_datagrams") - stat(&before.quic, "dropped_tx_datagrams")),
+            ("queue_drops_rx", stat(&after.quic, "dropped_rx_datagrams") - stat(&before.quic, "dropped_rx_datagrams")),
             ("cwnd_kb", (after.quic.path.cwnd / 1000) as f64),
             ("quic_rtt_us", after.quic.path.rtt.as_secs_f64() * 1e6),
             ("lost_units", count.lost_units as f64),

@@ -14,7 +14,8 @@
 # -r: the relay and the exit run on another machine of the LAN (rust/lab-relay, the far end of "relay") in place of this
 #     process, so the packets go through a real interface, for example Wi-Fi. Only for lab::bench. The loopback
 #     interface has less noise: use -r for what it cannot show (the queue of the interface, the radio), with 5 or more
-#     rounds. With -d the VPN of the phone must be off. docs/research/measure.md has the method.
+#     rounds. With -d the VPN of the phone must be off, or leave the LAN out of the tunnel. One far end serves one
+#     client at a time. docs/research/measure.md has the method.
 # relay: copies rust/lab-relay, rust/quinn-proto and src/test_relay/exit.rs to ~/docker/ombra-lab on the server, and
 #     builds and starts the container there. The server downloads the crates of Cargo.lock for the build. address is
 #     the address of the server in the LAN (default: the host of the ssh target). The container listens only there,
@@ -26,7 +27,7 @@
 #     comparisons of equal builds). Any other change can be noise. tunnel_ended counts the runs whose tunnel failed.
 #
 # The filter is a test name such as lab::bench::bench_padding or lab::lab_slow_uplink. LAB_REPEATS, LAB_SECS, LAB_CASES,
-# LAB_SEED and LAB_CLIENT_CPU go to the tests (see the two source files). LAB_COOL=<s> waits between the
+# LAB_SEED, LAB_CLIENT_CPU, LAB_ECN, LAB_SNDBUF and LAB_REPLY_TIMEOUT_MS go to the tests (see the two source files). LAB_COOL=<s> waits between the
 # runs on a device, so that it cools. LAB_FEATURES is the cargo features of the working tree (for example
 # connected-udp or phone), and LAB_BASE_FEATURES those of the ref of "ab": with the ref HEAD, "ab" then compares a
 # build with a feature and a build without it. The numbers are estimates for one machine.
@@ -40,7 +41,7 @@ readonly DEVICE_DIR=/data/local/tmp/ombra-lab
 readonly NDK_VERSION=${NDK_VERSION:-28.0.13004108}
 readonly SDK_DIR=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
 readonly -a LAB_FILES=(src/lab.rs src/lab src/test_relay.rs src/test_relay)
-readonly -a LAB_ENV=(LAB_REPEATS LAB_SECS LAB_CASES LAB_SEED LAB_CLIENT_CPU LAB_LOG LAB_RELAY_BBR LAB_RELAY LAB_RELAY_KEY LAB_IFACE)
+readonly -a LAB_ENV=(LAB_ECN LAB_REPEATS LAB_SECS LAB_CASES LAB_SEED LAB_CLIENT_CPU LAB_LOG LAB_RELAY_BBR LAB_RELAY LAB_RELAY_KEY LAB_IFACE LAB_SNDBUF LAB_REPLY_TIMEOUT_MS LAB_PATH LAB_BURST)
 # The far end of -r: its address with the port, and its key (written by "relay").
 readonly RELAY_FILE=$REPO_DIR/build/lab-relay
 readonly RELAY_PORT=47810
@@ -92,7 +93,11 @@ build() {
 run() {
   local exe=$1 out=$2 filter=$3 device=$4 name
   local -a env=()
-  for name in $LAB_ENV; do [[ -n ${(P)name:-} ]] && env+=("$name=${(P)name}"); done
+  # On the device the words go through a shell again: a value such as "upload max" needs its quotes there.
+  for name in $LAB_ENV; do
+    [[ -n ${(P)name:-} ]] || continue
+    if (( device )); then env+=("$name=${(qq)${(P)name}}"); else env+=("$name=${(P)name}"); fi
+  done
   local -a args=($filter --exact --ignored --nocapture --test-threads=1)
   if (( device )); then
     print -- "# battery $(adb shell dumpsys battery | sed -n 's/ *temperature: //p') (0.1 C), $(adb shell dumpsys thermalservice 2>/dev/null | grep -m1 'Thermal Status')" | tee -a $out

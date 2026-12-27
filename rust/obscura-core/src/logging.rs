@@ -1,11 +1,11 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::{
     Layer, Registry,
     filter::{Directive, EnvFilter, LevelFilter},
     layer::SubscriberExt as _,
-    registry,
+    registry, reload,
 };
 
 #[derive(Debug)]
@@ -37,6 +37,23 @@ pub fn flush_and_stop_persisted_log() {
 
 extern "C" fn at_exit() {
     flush_and_stop_persisted_log();
+}
+
+/// The filter of the live log, to change it while the process runs.
+static LIVE_FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+
+/// From now on the live log (Android: logcat) gets only warnings and errors (Ombra patch P70). Android calls it when
+/// the user turns Diagnostics off. Before, only the log files stopped: the INFO lines (target state, tunnel id,
+/// network interface) and the 1 Hz data path stats went to logcat until the process ended, which is days with an
+/// always-on VPN, and from there into a bug report of Android or a later debug bundle.
+pub fn quiet_live_log() {
+    if let Some(live_filter) = LIVE_FILTER.get() {
+        let _ = live_filter.reload(quiet_filter());
+    }
+}
+
+fn quiet_filter() -> EnvFilter {
+    EnvFilter::default().add_directive(LevelFilter::WARN.into())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -102,7 +119,9 @@ fn datapath_stats_directive(level: LevelFilter) -> Directive {
 }
 
 pub fn init(base_layer: impl Layer<Registry> + Send + Sync, persistence_dir: Option<&Utf8Path>, datapath_stats: bool) -> Option<LogPersistence> {
-    let registry = registry().with(base_layer.with_filter(live_filter(datapath_stats)));
+    let (live_filter, live_filter_handle) = reload::Layer::new(live_filter(datapath_stats));
+    let _ = LIVE_FILTER.set(live_filter_handle);
+    let registry = registry().with(base_layer.with_filter(live_filter));
     let persistence = match persistence_dir.map(build_log_roller) {
         Some(Ok((writer, persistence))) => {
             let fs_layer = tracing_subscriber::fmt::Layer::default()
@@ -154,6 +173,25 @@ mod tests {
             tracing::info!(target: DATAPATH_STATS_TARGET, "stats");
         });
         count.load(Ordering::Relaxed)
+    }
+
+    /// Ombra patch P70: a live log with Diagnostics on, then off. The INFO lines and the stats stop, a warning stays.
+    #[test]
+    fn a_quiet_live_log_gets_only_warnings_and_errors() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (filter, handle) = reload::Layer::new(live_filter(true));
+        let subscriber = registry().with(CountEvents(count.clone()).with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            let lines = || {
+                tracing::debug!(target: DATAPATH_STATS_TARGET, "stats");
+                tracing::info!("state");
+                tracing::warn!("warning");
+                count.swap(0, Ordering::Relaxed)
+            };
+            assert_eq!(lines(), 3);
+            handle.reload(quiet_filter()).unwrap();
+            assert_eq!(lines(), 1);
+        });
     }
 
     #[test]

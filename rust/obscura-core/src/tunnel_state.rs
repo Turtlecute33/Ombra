@@ -93,7 +93,7 @@ impl TunnelState {
                 let QuicWgTrafficStats { connected_at, tx_bytes, rx_bytes, latest_latency_ms } = conn.traffic_stats();
                 traffic_stats.connected_ms = traffic_stats
                     .connected_ms
-                    .saturating_add(connected_at.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+                    .saturating_add(WakeInstant::now().saturating_duration_since(connected_at).as_millis().try_into().unwrap_or(u64::MAX));
                 traffic_stats.rx_bytes = traffic_stats.rx_bytes.saturating_add(rx_bytes);
                 traffic_stats.tx_bytes = traffic_stats.tx_bytes.saturating_add(tx_bytes);
                 traffic_stats.latest_latency_ms = latest_latency_ms;

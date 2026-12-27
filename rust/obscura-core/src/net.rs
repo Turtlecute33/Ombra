@@ -30,6 +30,37 @@ pub const FWMARK: u32 = u32::from_be_bytes(*b"obsc");
 const UDP_RECV_BUFFER_SIZE: usize = 8 << 20;
 const UDP_SEND_BUFFER_SIZE: usize = 2 << 20;
 
+/// The send buffer of the QUIC socket on Android follows the rate (Ombra patch P68): the smallest and the largest
+/// request. Linux gives the socket two times the request.
+const QUIC_SEND_BUFFER_MIN: usize = 128 << 10;
+const QUIC_SEND_BUFFER_MAX: usize = UDP_SEND_BUFFER_SIZE;
+
+/// The send buffer request for a socket that sent `bytes` in the last second: what it sends in 1/8 s, between the two
+/// limits. With the two times of Linux, the buffer holds at most about 0.25 s of data. Above 134 Mbit/s it is the 2 MiB
+/// of before.
+///
+/// The packets that wait in the queue of the interface and in its driver count against the send buffer of their
+/// socket until they are sent (the Wi-Fi driver of a Pixel does not take them out of that count). So the buffer is the
+/// limit of the queue that an upload makes in the phone itself when the first hop is slower than the upload: weak
+/// Wi-Fi, or a fast line behind slow Wi-Fi. With the fixed 2 MiB (4 MiB in the kernel), about 3 MB could wait there:
+/// more than 1 s at 20 Mbit/s, with no loss that slows the inner TCP flows down. A TCP socket of an app has such a
+/// limit from the kernel (TCP small queues), but its packets leave that count when they go into the tunnel.
+///
+/// A smaller buffer at a high rate costs rate: on the phone, an upload at about 165 Mbit/s over Wi-Fi had its rate
+/// with 2 MiB, and less with each smaller size (`docs/research/lab-2026-12-27.md`, L27-3). So the rule changes nothing
+/// at such a rate, and limits only the queue of a slow link. A mobile interface that takes each packet at once (the
+/// modem has the queue) gets nothing from this.
+pub fn quic_send_buffer(bytes_last_second: u64) -> usize {
+    usize::try_from(bytes_last_second / 8)
+        .unwrap_or(usize::MAX)
+        .clamp(QUIC_SEND_BUFFER_MIN, QUIC_SEND_BUFFER_MAX)
+}
+
+/// Whether `request` is the smallest or the largest request of [`quic_send_buffer`].
+pub fn is_quic_send_buffer_limit(request: usize) -> bool {
+    request == QUIC_SEND_BUFFER_MIN || request == QUIC_SEND_BUFFER_MAX
+}
+
 #[derive(PartialEq, Eq, Clone, Debug, Deserialize, Serialize)]
 pub struct NetworkInterface {
     pub name: String,
@@ -175,6 +206,10 @@ pub struct RelayEndpoint {
     /// The socket that the endpoint uses now (Ombra patch P62).
     #[cfg(all(target_os = "macos", feature = "connected-udp"))]
     socket: Arc<std::sync::Mutex<Arc<RelaySocket>>>,
+    /// A second handle of the socket that the endpoint uses now, only to set its send buffer (Ombra patch P68). quinn
+    /// owns the socket and gives no access to it.
+    #[cfg(not(all(target_os = "macos", feature = "connected-udp")))]
+    socket: Arc<std::sync::Mutex<std::net::UdpSocket>>,
 }
 
 #[cfg(all(target_os = "macos", feature = "connected-udp"))]
@@ -212,6 +247,9 @@ impl RelayEndpoint {
     pub fn socket(&self) -> Arc<RelaySocket> {
         self.socket.lock().unwrap().clone()
     }
+
+    /// Nothing: only Android changes the send buffer (P68).
+    pub fn set_send_buffer(&self, _request: usize) {}
 }
 
 /// Without a peer the socket works too, only with more CPU.
@@ -226,12 +264,26 @@ fn connect_or_warn(socket: &RelaySocket, relay: SocketAddr) {
 #[cfg(not(all(target_os = "macos", feature = "connected-udp")))]
 impl RelayEndpoint {
     fn new(config: quinn::EndpointConfig, udp: std::net::UdpSocket, runtime: Arc<dyn quinn::Runtime>, small_udp_payload: bool) -> io::Result<Self> {
-        Ok(Self { endpoint: quinn::Endpoint::new(config, None, udp, runtime)?, small_udp_payload })
+        let socket = Arc::new(std::sync::Mutex::new(udp.try_clone()?));
+        Ok(Self { endpoint: quinn::Endpoint::new(config, None, udp, runtime)?, small_udp_payload, socket })
     }
 
     /// Moves the endpoint to `udp`.
     pub fn rebind(&self, udp: std::net::UdpSocket, _relay: SocketAddr) -> io::Result<()> {
-        self.endpoint.rebind(udp)
+        let socket = udp.try_clone()?;
+        self.endpoint.rebind(udp)?;
+        *self.socket.lock().unwrap() = socket;
+        Ok(())
+    }
+
+    /// Sets the send buffer of the socket that the endpoint uses now (P68). A failure changes nothing.
+    pub fn set_send_buffer(&self, request: usize) {
+        let _ = socket2::SockRef::from(&*self.socket.lock().unwrap()).set_send_buffer_size(request);
+    }
+
+    #[cfg(test)]
+    pub fn send_buffer(&self) -> usize {
+        socket2::SockRef::from(&*self.socket.lock().unwrap()).send_buffer_size().unwrap()
     }
 
     /// Nothing: the socket has no peer.
@@ -280,6 +332,20 @@ mod tests {
         let tuned = Socket::from(new_udp(None).unwrap());
         assert!(tuned.recv_buffer_size().unwrap() > default.recv_buffer_size().unwrap());
         assert!(tuned.send_buffer_size().unwrap() > default.send_buffer_size().unwrap());
+    }
+
+    #[test]
+    fn the_quic_send_buffer_follows_the_rate_between_its_limits() {
+        const MBIT: u64 = 1_000_000 / 8;
+        assert_eq!(quic_send_buffer(0), QUIC_SEND_BUFFER_MIN);
+        assert_eq!(quic_send_buffer(8 * MBIT), QUIC_SEND_BUFFER_MIN);
+        // 0.25 s of data in the two times of the request that Linux gives.
+        let at_20 = quic_send_buffer(20 * MBIT);
+        assert_eq!(at_20, 312_500);
+        assert_eq!(2 * at_20 as u64 * 1000 / (20 * MBIT), 250);
+        // The size of before at the rates where a smaller one cost rate on the phone.
+        assert_eq!(quic_send_buffer(135 * MBIT), UDP_SEND_BUFFER_SIZE);
+        assert_eq!(quic_send_buffer(u64::MAX), UDP_SEND_BUFFER_SIZE);
     }
 
     fn interface(network_handle: u64, mtu_hint: Option<u16>) -> NetworkInterface {

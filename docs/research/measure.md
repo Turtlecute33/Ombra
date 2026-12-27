@@ -92,8 +92,10 @@ scripts/lab.zsh run -d -r lab::bench::bench_padding
 - On the Mac, the script binds the socket of the client to the interface of the route to the server (`LAB_IFACE`),
   as the Mac daemon binds its socket. Only such a socket gets a peer with `connected-udp`.
 - An installed Ombra Mac can stay connected in its default mode: the lock permits the LAN [V, 2026-12-27].
-- On the phone the VPN must be off, also "Always-on VPN" with its block of other connections: the test binary runs
-  from `adb shell`, outside the app.
+- On the phone the VPN can stay connected when "LAN access" is on in Ombra and "Block connections without VPN" is off:
+  the routes of the tunnel then leave out the private ranges, and the test binary, which runs from `adb shell` outside
+  the app, reaches the far end on the Wi-Fi [V, 2026-12-27, Android 17]. In each other case the VPN must be off, also
+  "Always-on VPN" with its block of other connections.
 - For a link with a fixed rate and delay, use `tc` on the router. `LAB_PATH` does not work with `-r`.
 - With `-r` the bytes of an upload are those of the units with a reply, not those that the exit counted. So compare
   `-r` numbers only with `-r` numbers.
@@ -209,7 +211,8 @@ Ethernet, the LAN with Wi-Fi, a test relay on a VPS, the real relay.
 
 - The LAN lab does not have the utun and `pf` of the Mac, the TUN of the Android VPN service, or the real relay. A
   result of it does not replace the owner test with the app.
-- The LAN lab ran from the Mac on Wi-Fi and from the Android emulator. It did not run on a phone.
+- The LAN lab ran from the Mac on Wi-Fi, from the Android emulator, and from the phone on Wi-Fi (2026-12-27,
+  `lab-2026-12-27.md`). One far end serves one client at a time: all clients have the same keys.
 - `bench.zsh` ran only on the loopback interface of the Mac and from the Android emulator, and its `serve` command only
   with stand-ins for `ssh` and `scp`. It did not run through a real relay.
 - The far end is test code. A device of the LAN can send it packets, so the container has the limits of section 3.

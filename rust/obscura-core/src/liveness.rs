@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 const MAX_ALLOWED_LOST_PROBES: usize = 4;
-const MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP: usize = if MAC_CLIENT { 0 } else { 1 };
+const MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP: usize = 0;
 const BUSY_PING_PERIOD: Duration = Duration::from_secs(1);
 const IDLE_PING_PERIOD: Duration = Duration::from_secs(55);
 const_assert_ne!(
@@ -21,12 +21,21 @@ const_assert_ne!(
 );
 const MIN_PROBE_LOST_PERIOD: Duration = Duration::from_secs(1);
 const MAX_PROBE_LOST_PERIOD: Duration = Duration::from_secs(30);
-/// The check after a wake or a move, until a probe is answered. macOS (Ombra patch P55): a probe each 250 ms, and the
-/// tunnel is dead when none of them has an answer 2 s after the first one. The Wi-Fi of a Mac works again about 0.4 s
-/// after the wake (system log, 2026-12-25), so the first probe is lost. With one probe each second, as on the phone,
-/// a dead tunnel is also found after 2 s, but one that lives was kept only when the network was back 1 s after the wake.
-const MIN_PROBE_LOST_PERIOD_AFTER_SLEEP: Duration = if MAC_CLIENT { Duration::from_secs(2) } else { MIN_PROBE_LOST_PERIOD };
+/// The check after a wake or a move, until a probe is answered (Ombra patch P55, on Android P67): a probe each 250 ms,
+/// and the tunnel is dead when none of them has an answer 2 s after the first one on macOS, and 3 s on Android. The
+/// Wi-Fi of a Mac works again about 0.4 s after the wake (system log, 2026-12-25), so the first probe is lost. With one
+/// probe each second, as Android had until P67, a dead tunnel was also found after 2 s, but one that lives was kept only
+/// when the network was back 1 s after the wake and neither of the two probes was lost. The radio of a phone can need 1
+/// to 2 s, and a tunnel without a WireGuard session needs two round trips for its first answer, so Android waits 3 s.
+const MIN_PROBE_LOST_PERIOD_AFTER_SLEEP: Duration = Duration::from_secs(if MAC_CLIENT { 2 } else { 3 });
+/// The longest time until a probe of this check is lost. One answer that came late, for example 5 s after a stop of the
+/// radio, makes the time of all probes long (`slowest_pongs`, 30 s at most), and a wake keeps these answers: without
+/// this limit, a tunnel that is dead after the wake was found only after that time.
+const MAX_PROBE_LOST_PERIOD_AFTER_SLEEP: Duration = Duration::from_secs(5);
 const MIN_PING_PERIOD_AFTER_SLEEP: Duration = Duration::from_millis(250);
+/// A poll of this check that comes so long after its time shows that the system did not run, for example a phone that
+/// went to sleep again before the answer came. The probes from before prove nothing then, and the check starts again.
+const LATE_POLL: Duration = Duration::from_secs(1);
 const SLOW_PONG_WINDOW: u32 = 100;
 /// Ombra patch P4 (B1 guard 2): with the MTU floor, every 10th busy probe is a large one.
 const LARGE_PROBE_INTERVAL: u32 = 10;
@@ -77,6 +86,8 @@ pub struct LivenessChecker {
     outstanding_pongs: VecDeque<SentPing>,
     last_ping_sent_at: Option<WakeInstant>,
     slowest_pongs: VecDeque<ReceivedPong>,
+    /// The time that the last poll gave for the next one.
+    next_poll_at: Option<WakeInstant>,
 }
 
 struct SentPing {
@@ -114,14 +125,15 @@ impl LivenessChecker {
             outstanding_pongs: Default::default(),
             last_ping_sent_at: None,
             slowest_pongs: Default::default(),
+            next_poll_at: None,
         }
     }
 
     /// The relay closes the connection `time` after the last packet of the client: the idle timeout of QUIC (RFC 9000,
     /// section 10.1), which counts on the clock of the relay, also while this system sleeps. The timers of quinn stop in a
     /// sleep, so quinn itself does not see it. macOS (Ombra Mac): after a sleep of two times `time`, the tunnel is dead at
-    /// the wake, with no wait for the probes ([`MIN_PROBE_LOST_PERIOD_AFTER_SLEEP`], 2 s), so the next connect starts that
-    /// much sooner. Android keeps the probes until a test on a phone.
+    /// the wake, with no wait for the probes ([`MIN_PROBE_LOST_PERIOD_AFTER_SLEEP`]), so the next connect starts that
+    /// much sooner (Ombra patch P65, on Android P67).
     pub fn with_relay_timeout(mut self, time: Duration) -> Self {
         self.relay_forgets_after = Some(time);
         self
@@ -130,16 +142,28 @@ impl LivenessChecker {
     /// Call when a WireGuard message goes to the relay that this type does not see: a handshake or a keepalive. It also
     /// keeps the connection open at the relay.
     pub fn sent_wg_message(&mut self, now: WakeInstant) {
+        self.sent_to_relay(now);
+    }
+
+    /// A packet goes to the relay now. The first one after a time without a packet shows a sleep: see
+    /// [`Self::see_if_the_relay_forgot`]. A tunnel that is awake sends a probe each 55 s at least.
+    fn sent_to_relay(&mut self, now: WakeInstant) {
+        self.see_if_the_relay_forgot(now);
         self.last_exchange_at = Some(now);
     }
 
-    /// Before a wake or a move changes the times. Two times the timeout: the relay starts its time again one time, when it
-    /// sends its first packet after the last one of the client, for example a packet of a server for an open connection
-    /// that comes in the sleep. That packet is at most one timeout later, so after two of them the connection is closed in
-    /// each case.
+    /// The relay has no connection any more, so the next poll ends the tunnel. The caller can poll at once.
+    pub fn relay_forgot(&self) -> bool {
+        self.relay_forgot
+    }
+
+    /// Before a packet to the relay, a wake or a move changes the times. Two times the timeout: the relay starts its
+    /// time again one time, when it sends its first packet after the last one of the client, for example a packet of a
+    /// server for an open connection that comes in the sleep. That packet is at most one timeout later, so after two of
+    /// them the connection is closed in each case. Not only at a wake: after a sleep, a packet of an app or the probe
+    /// of the idle tunnel often goes out before the system tells the wake, and that packet would hide the sleep.
     fn see_if_the_relay_forgot(&mut self, now: WakeInstant) {
-        if MAC_CLIENT
-            && let (Some(timeout), Some(at)) = (self.relay_forgets_after, self.last_exchange_at)
+        if let (Some(timeout), Some(at)) = (self.relay_forgets_after, self.last_exchange_at)
             && now.saturating_duration_since(at) >= timeout * 2
         {
             self.relay_forgot = true;
@@ -147,12 +171,12 @@ impl LivenessChecker {
     }
 
     fn probe_lost_period(&self) -> Duration {
-        let min = if self.is_waking {
-            MIN_PROBE_LOST_PERIOD_AFTER_SLEEP
+        let (min, max) = if self.is_waking {
+            (MIN_PROBE_LOST_PERIOD_AFTER_SLEEP, MAX_PROBE_LOST_PERIOD_AFTER_SLEEP)
         } else {
-            MIN_PROBE_LOST_PERIOD
+            (MIN_PROBE_LOST_PERIOD, MAX_PROBE_LOST_PERIOD)
         };
-        self.twice_the_slowest_rtt().clamp(min, MAX_PROBE_LOST_PERIOD)
+        self.twice_the_slowest_rtt().clamp(min, max)
     }
 
     /// Zero without a pong.
@@ -202,7 +226,7 @@ impl LivenessChecker {
     }
 
     fn sent_traffic_at(&mut self, now: WakeInstant) -> Option<Vec<u8>> {
-        self.last_exchange_at = Some(now);
+        self.sent_to_relay(now);
         if self.last_ping_sent_at.is_none_or(|last_ping| now > last_ping + BUSY_PING_PERIOD) {
             // Ping is overdue. Don't wait for next poll call.
             tracing::info!(message_id = "k5jg6f3w", "liveness checker sent_traffic returning packet");
@@ -239,12 +263,20 @@ impl LivenessChecker {
         let (traffic_proves_life, busy_probes_with_large_checks) = (self.traffic_proves_life, self.busy_probes_with_large_checks);
         let (last_exchange_at, relay_forgets_after, relay_forgot) = (self.last_exchange_at, self.relay_forgets_after, self.relay_forgot);
         let slowest_pongs = std::mem::take(&mut self.slowest_pongs);
+        // The numbers of the probes go on: the list of the slowest answers forgets an answer by the distance of its
+        // number. With numbers from 0 again, one slow answer after a wake stayed over each later wake, and the checks
+        // then sent one probe each second in place of four.
+        let next_id_seq = self.next_id_seq;
         *self = Self::new(self.mtu, self.large_probe_mtu, self.src_ip, self.dst_ip);
+        self.next_id_seq = next_id_seq;
         self.traffic_proves_life = traffic_proves_life;
         self.busy_probes_with_large_checks = busy_probes_with_large_checks;
         self.slowest_pongs = slowest_pongs;
         (self.last_exchange_at, self.relay_forgets_after, self.relay_forgot) = (last_exchange_at, relay_forgets_after, relay_forgot);
         self.is_waking = true;
+        // The first poll comes at once, or with the next run of the timer of before, at most this much later. One that
+        // comes late shows a system that slept again after this wake.
+        self.next_poll_at = Some(now + BUSY_PING_PERIOD);
         // Immediately test connection after wake.
         self.send_ping(now, false)
     }
@@ -280,6 +312,19 @@ impl LivenessChecker {
             );
             return LivenessCheckerPoll::Dead;
         }
+        // The system did not run since the probes of the check after a wake or a move went out: their answers could
+        // not come, or wait in the socket. A new probe starts the check again, with its full time.
+        if self.is_waking
+            && self
+                .next_poll_at
+                .take()
+                .is_some_and(|planned| now.saturating_duration_since(planned) > LATE_POLL)
+        {
+            tracing::info!(message_id = "Lp4sWk7N", "liveness checker poll came late, starting the check again");
+            self.outstanding_pongs.clear();
+            self.probes_sent_since_received_traffic = 0;
+            return LivenessCheckerPoll::SendPacket(self.send_ping(now, false));
+        }
         let (lost_probes, next_probe_loss) = self.lost_probe_count_and_time_of_next_loss(now);
         let max_lost_probes = if self.is_waking {
             MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP
@@ -304,10 +349,13 @@ impl LivenessChecker {
             return LivenessCheckerPoll::LargeProbesLost;
         }
 
-        let ping_period = if MAC_CLIENT && self.is_waking {
+        let ping_period = if self.is_waking {
             // On a slow path not faster than the answers come, because each probe can carry a new handshake.
             self.twice_the_slowest_rtt().clamp(MIN_PING_PERIOD_AFTER_SLEEP, BUSY_PING_PERIOD)
-        } else if self.sent_user_traffic_since_last_ping || lost_probes != 0 {
+        } else if self.sent_user_traffic_since_last_ping || lost_probes != 0 || self.slowest_pongs.is_empty() {
+            // Also until the first answer of a new tunnel. A packet from the exit takes a lost probe out of the count
+            // (C4), and the exit sends such packets into a tunnel that connected again with the same key. The connect
+            // waits for the first answer, so with the idle period a lost first probe held it for 55 s.
             BUSY_PING_PERIOD
         } else {
             IDLE_PING_PERIOD
@@ -326,7 +374,7 @@ impl LivenessChecker {
             tracing::info!(message_id = "7UnUaqos", "liveness checker poll returning SendPacket",);
             // No large probe before the first answer after a wake or a move: with a probe each 250 ms (P55), three of them would be
             // lost before the network works, and guard 2 would take that for a small MTU.
-            let busy = self.sent_user_traffic_since_last_ping && !(MAC_CLIENT && self.is_waking);
+            let busy = self.sent_user_traffic_since_last_ping && !self.is_waking;
             return LivenessCheckerPoll::SendPacket(self.send_ping(now, busy));
         }
 
@@ -343,6 +391,7 @@ impl LivenessChecker {
             until_next_poll_ms = next_poll.saturating_duration_since(now).as_millis(),
             "liveness checker poll returning AliveUntil",
         );
+        self.next_poll_at = Some(next_poll);
         LivenessCheckerPoll::AliveUntil(next_poll)
     }
 
@@ -453,7 +502,7 @@ impl LivenessChecker {
 
     /// `busy`: the probe is sent because the tunnel carries user traffic.
     fn send_ping(&mut self, now: WakeInstant, busy: bool) -> Vec<u8> {
-        self.last_exchange_at = Some(now);
+        self.sent_to_relay(now);
         let large = self.next_probe_is_large(busy);
         let size = self.large_probe_mtu.filter(|_| large).unwrap_or(self.mtu);
         self.last_ping_sent_at = Some(now);
@@ -668,33 +717,43 @@ mod tests {
         assert!(matches!(checker.poll_at(now), LivenessCheckerPoll::Dead));
     }
 
+    /// The time until the check after a wake or a move says dead, when no probe gets an answer while the apps send and
+    /// packets come from the exit.
+    fn dead_after_with_traffic(checker: &mut LivenessChecker, start: WakeInstant) -> Duration {
+        let mut now = start;
+        while now.saturating_duration_since(start) < Duration::from_secs(60) {
+            let _ = checker.sent_traffic_at(now);
+            checker.received_traffic();
+            match checker.poll_at(now) {
+                LivenessCheckerPoll::SendPacket(_) => {}
+                LivenessCheckerPoll::AliveUntil(next) => now = next,
+                LivenessCheckerPoll::Dead => return now.saturating_duration_since(start),
+                LivenessCheckerPoll::LargeProbesLost => unreachable!("no large probes"),
+            }
+        }
+        panic!("not dead after 60 s");
+    }
+
     #[test]
     fn after_a_rebind_packets_from_the_exit_prove_nothing_until_a_probe_returns() {
+        let near = |time: Duration, expected: Duration| time.abs_diff(expected) < Duration::from_millis(50);
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
         let mut now = WakeInstant::now();
-        let _ = checker.rebind(true);
-        for _ in 0..2 {
-            now = now + Duration::from_millis(1001);
-            assert!(checker.sent_traffic_at(now).is_some());
-            // From the old socket: the relay still sends to the old address.
-            checker.received_traffic();
-        }
-        assert!(matches!(checker.poll_at(now + Duration::from_millis(1001)), LivenessCheckerPoll::Dead));
+        // From the old socket: the relay still sends to the old address.
+        let _ = checker.rebind_at(now, true);
+        let time = dead_after_with_traffic(&mut checker, now);
+        assert!(near(time, MIN_PROBE_LOST_PERIOD_AFTER_SLEEP), "{time:?}");
 
         // A wake (screen on) before the first answer keeps the guard.
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
-        let _ = checker.rebind(true);
-        let _ = checker.wake();
-        for _ in 0..2 {
-            now = now + Duration::from_millis(1001);
-            assert!(checker.sent_traffic_at(now).is_some());
-            checker.received_traffic();
-        }
-        assert!(matches!(checker.poll_at(now + Duration::from_millis(1001)), LivenessCheckerPoll::Dead));
+        let _ = checker.rebind_at(now, true);
+        let _ = checker.wake_at(now);
+        let time = dead_after_with_traffic(&mut checker, now);
+        assert!(near(time, MIN_PROBE_LOST_PERIOD_AFTER_SLEEP), "{time:?}");
 
         // An answered probe shows that the new path works; then packets from the exit count again.
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
-        let probe = checker.rebind(true);
+        let probe = checker.rebind_at(now, true);
         assert!(checker.process_potential_probe_response_at(&pong(&probe), now).is_some());
         for _ in 0..20 {
             now = now + Duration::from_millis(1001);
@@ -705,7 +764,7 @@ mod tests {
 
         // A new socket that replaced the old one (Speed mode): packets from the exit count at once.
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
-        let _ = checker.rebind(false);
+        let _ = checker.rebind_at(now, false);
         for _ in 0..5 {
             now = now + Duration::from_millis(1001);
             assert!(checker.sent_traffic_at(now).is_some());
@@ -736,7 +795,7 @@ mod tests {
 
         // Then every tenth busy probe is large again.
         let mut checker = LivenessChecker::new(SMALL, Some(LARGE), CLIENT_IP, GATEWAY_IP);
-        let _ = checker.rebind(true);
+        let _ = checker.rebind_at(start, true);
         let (sizes, _) = busy_tunnel(&mut checker, start, 26, |_| true);
         let large: Vec<usize> = sizes
             .iter()
@@ -774,7 +833,8 @@ mod tests {
         let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(start) else {
             panic!("expected probe");
         };
-        let high_rtt = Duration::from_millis(1200);
+        // Twice this time is more than the shortest time of the check after a wake, on macOS and on Android.
+        let high_rtt = Duration::from_millis(1800);
         assert!(checker.process_potential_probe_response_at(&pong(&probe), start + high_rtt).is_some());
         assert_eq!(checker.probe_lost_period(), high_rtt * 2);
 
@@ -791,7 +851,6 @@ mod tests {
 
     /// Without padding, an app that sends all the time, and a network that works only 1.6 s after the move: the lost probes
     /// must not look like a small MTU.
-    #[cfg(all(target_os = "macos", not(feature = "phone")))]
     #[test]
     fn after_a_move_no_large_probe_goes_before_the_first_answer() {
         let mut checker = LivenessChecker::new(SMALL, Some(LARGE), CLIENT_IP, GATEWAY_IP);
@@ -813,7 +872,6 @@ mod tests {
     }
 
     /// Ombra patch P55: the number of probes and the time from a wake until the tunnel is dead, without an answer.
-    #[cfg(all(target_os = "macos", not(feature = "phone")))]
     fn probes_until_dead(checker: &mut LivenessChecker, wake: WakeInstant) -> (usize, Duration) {
         let (mut now, mut probes) = (wake, 1);
         loop {
@@ -826,9 +884,8 @@ mod tests {
         }
     }
 
-    /// After a night with the lid closed, the relay closed the connection hours ago. The 2 s of probes only made the wait
-    /// for the next connect longer.
-    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    /// After a night of sleep, the relay closed the connection hours ago. The time of the probes only made the wait for
+    /// the next connect longer.
     #[test]
     fn after_a_sleep_of_two_idle_timeouts_the_tunnel_is_dead_at_the_wake() {
         const TIMEOUT: Duration = Duration::from_secs(600);
@@ -850,15 +907,43 @@ mod tests {
             let _ = slept.rebind_at(wake + Duration::from_secs(1), true);
             assert!(is_dead(&mut slept, wake + Duration::from_secs(1)));
 
-            // A shorter sleep: the relay can still have the connection, so the probes decide, in 2 s.
+            // A shorter sleep: the relay can still have the connection, so the probes decide.
             let (mut napped, wake) = (checker(), start + (TIMEOUT * 2 - Duration::from_secs(5)));
             send(&mut napped, start);
             let _ = napped.wake_at(wake);
             let (probes, time) = probes_until_dead(&mut napped, wake);
-            assert!(probes == 8 && time > Duration::from_millis(1900), "{probes} probes, {time:?}");
+            assert!(probes == PROBES_OF_THE_CHECK && time > CHECK - Duration::from_millis(100), "{probes} probes, {time:?}");
         }
 
-        // The Mac comes back on another network.
+        // The wake comes after the first packet: a packet of an app, the probe of the idle tunnel or a WireGuard message
+        // goes out as soon as the system runs again, before the system tells the wake.
+        for send in [
+            (|checker, at| drop(checker.sent_traffic_at(at))) as fn(&mut LivenessChecker, WakeInstant),
+            |checker, at| drop(checker.poll_at(at)),
+            |checker, at| checker.sent_wg_message(at),
+        ] {
+            let (mut slept, wake) = (checker(), start + TIMEOUT * 2);
+            let _ = slept.sent_traffic_at(start);
+            assert!(matches!(slept.poll_at(start), LivenessCheckerPoll::AliveUntil(_)));
+            send(&mut slept, wake);
+            assert!(slept.relay_forgot());
+            assert!(is_dead(&mut slept, wake));
+            let _ = slept.wake_at(wake + Duration::from_millis(300));
+            assert!(is_dead(&mut slept, wake + Duration::from_millis(300)));
+        }
+        // A tunnel that is awake and idle sends its probe each 55 s, so it is never dead by this rule.
+        let mut idle = checker();
+        let (probe, mut now) = (idle.send_ping(start, false), start);
+        assert!(idle.process_potential_probe_response_at(&pong(&probe), start).is_some());
+        while now.saturating_duration_since(start) < TIMEOUT * 3 {
+            match idle.poll_at(now) {
+                LivenessCheckerPoll::SendPacket(probe) => assert!(idle.process_potential_probe_response_at(&pong(&probe), now).is_some()),
+                LivenessCheckerPoll::AliveUntil(next) => now = next,
+                end @ (LivenessCheckerPoll::Dead | LivenessCheckerPoll::LargeProbesLost) => panic!("{end:?}"),
+            }
+        }
+
+        // The system comes back on another network.
         let mut moved = checker();
         moved.sent_wg_message(start);
         let _ = moved.rebind_at(start + TIMEOUT * 2, true);
@@ -881,21 +966,30 @@ mod tests {
         assert!(!is_dead(&mut new, start + TIMEOUT * 2));
     }
 
-    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    /// The time of the check after a wake or a move, and its probes: one each 250 ms.
+    const CHECK: Duration = MIN_PROBE_LOST_PERIOD_AFTER_SLEEP;
+    const PROBES_OF_THE_CHECK: usize = if MAC_CLIENT { 8 } else { 12 };
+
     #[test]
-    fn after_a_wake_a_probe_goes_each_250_ms_and_the_tunnel_is_dead_after_2_s() {
-        let near = |time: Duration, ms: u64| time.abs_diff(Duration::from_millis(ms)) < Duration::from_millis(50);
+    fn after_a_wake_a_probe_goes_each_250_ms_until_the_tunnel_is_dead() {
+        let near = |time: Duration, expected: Duration| time.abs_diff(expected) < Duration::from_millis(50);
+        let start = WakeInstant::now();
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
-        let _ = checker.wake();
-        let (probes, time) = probes_until_dead(&mut checker, WakeInstant::now());
-        assert!(probes == 8 && near(time, 2000), "{probes} probes, {time:?}");
+        let _ = checker.wake_at(start);
+        let (probes, time) = probes_until_dead(&mut checker, start);
+        assert!(probes == PROBES_OF_THE_CHECK && near(time, CHECK), "{probes} probes, {time:?}");
 
         // An answer to any of them ends the check: the next probe is the idle one.
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
-        let _ = checker.wake();
-        let now = WakeInstant::now() + Duration::from_millis(1900);
-        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(now) else {
-            panic!("no second probe")
+        let _ = checker.wake_at(start);
+        let mut now = start;
+        let probe = loop {
+            match checker.poll_at(now) {
+                LivenessCheckerPoll::SendPacket(probe) if now.saturating_duration_since(start) >= Duration::from_millis(1700) => break probe,
+                LivenessCheckerPoll::SendPacket(_) => {}
+                LivenessCheckerPoll::AliveUntil(next) => now = next,
+                end @ (LivenessCheckerPoll::Dead | LivenessCheckerPoll::LargeProbesLost) => panic!("{end:?}"),
+            }
         };
         assert!(checker.process_potential_probe_response_at(&pong(&probe), now).is_some());
         assert!(!checker.is_waking());
@@ -907,8 +1001,83 @@ mod tests {
         // On a slow path, the probes and the end wait for the time that the answers took before.
         let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
         checker.update_slowest_pongs_list(0, Duration::from_millis(1200));
-        let _ = checker.wake();
-        let (probes, time) = probes_until_dead(&mut checker, WakeInstant::now());
-        assert!(probes == 3 && near(time, 2400), "{probes} probes, {time:?}");
+        let _ = checker.wake_at(start);
+        let (probes, time) = probes_until_dead(&mut checker, start);
+        assert!(probes == 3 && near(time, CHECK.max(Duration::from_millis(2400))), "{probes} probes, {time:?}");
+
+        // A slow answer after a wake leaves the list of the slowest answers as each other one: 100 probes later.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let probe = checker.wake_at(start);
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), start + Duration::from_millis(1500)).is_some());
+        let mut now = start;
+        for _ in 0..=SLOW_PONG_WINDOW {
+            now = now + Duration::from_secs(2);
+            let probe = checker.wake_at(now);
+            assert!(checker.process_potential_probe_response_at(&pong(&probe), now + Duration::from_millis(20)).is_some());
+        }
+        assert_eq!(checker.twice_the_slowest_rtt(), Duration::from_millis(40));
+
+        // One answer that came very late before the wake does not make the check that long.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        checker.update_slowest_pongs_list(0, Duration::from_secs(8));
+        let _ = checker.wake_at(start);
+        let (_, time) = probes_until_dead(&mut checker, start);
+        assert!(near(time, MAX_PROBE_LOST_PERIOD_AFTER_SLEEP), "{time:?}");
+    }
+
+    /// A phone wakes for a moment (the end of Doze with the screen off) and sleeps again before the answer of the probe
+    /// comes. At the next run of the timers, minutes later, the probe from before must not end the tunnel.
+    #[test]
+    fn a_poll_that_comes_late_starts_the_check_after_a_wake_again() {
+        let start = WakeInstant::now();
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let _ = checker.wake_at(start);
+        assert!(matches!(checker.poll_at(start), LivenessCheckerPoll::AliveUntil(_)));
+        let later = start + Duration::from_secs(600);
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(later) else {
+            panic!("no new probe")
+        };
+        assert!(matches!(checker.poll_at(later), LivenessCheckerPoll::AliveUntil(_)));
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), later + Duration::from_millis(40)).is_some());
+        assert!(!checker.is_waking());
+
+        // Without an answer, the check has its full time again.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let _ = checker.wake_at(start);
+        assert!(matches!(checker.poll_at(start), LivenessCheckerPoll::AliveUntil(_)));
+        assert!(matches!(checker.poll_at(later), LivenessCheckerPoll::SendPacket(_)));
+        let (probes, time) = probes_until_dead(&mut checker, later);
+        assert!(probes == PROBES_OF_THE_CHECK && time > CHECK - Duration::from_millis(100), "{probes} probes, {time:?}");
+
+        // The same when the system slept before the first poll after the wake.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let _ = checker.wake_at(start);
+        assert!(matches!(checker.poll_at(later), LivenessCheckerPoll::SendPacket(_)));
+
+        // A tunnel that is not in this check keeps its count of lost probes.
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let (_, now) = busy_tunnel(&mut checker, start, 10, |_| false);
+        assert!(matches!(checker.poll_at(now + Duration::from_secs(600)), LivenessCheckerPoll::Dead));
+    }
+
+    /// A new tunnel to the same exit with the same key gets the packets of the connections of before. The connect waits
+    /// for the first answer, and a probe that is lost must go again after 1 s, not after the idle period of 55 s.
+    #[test]
+    fn a_lost_first_probe_is_sent_again_while_the_exit_sends() {
+        let start = WakeInstant::now();
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        assert!(matches!(checker.poll_at(start), LivenessCheckerPoll::SendPacket(_)));
+        checker.received_traffic();
+        let now = start + Duration::from_millis(1100);
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(now) else {
+            panic!("no second probe")
+        };
+        // After the first answer an idle tunnel has the idle period.
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), now).is_some());
+        checker.received_traffic();
+        assert!(matches!(
+            checker.poll_at(now + Duration::from_secs(5)),
+            LivenessCheckerPoll::AliveUntil(_)
+        ));
     }
 }

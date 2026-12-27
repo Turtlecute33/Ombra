@@ -8,7 +8,8 @@ use crate::tokio::AbortOnDrop;
 use quinn::{AckFrequencyConfig, ConnectionError, MtuDiscoveryConfig, TransportConfig, TransportErrorCode, VarInt};
 use static_assertions::const_assert;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// The smallest interface MTU that carries a full 1350-byte UDP payload over IPv4.
@@ -58,6 +59,14 @@ const ACK_ELICITING_THRESHOLD: u32 = 3;
 /// fell by about half. 25 gave little more and made uploads slower, because the exit's answers then wait for their
 /// ACK.
 const LOCAL_ACK_THRESHOLD: u64 = 10;
+/// No ECN mark on the packets to the relay (quinn-proto patch Q6, Ombra patch P66). quinn marks each packet ECT(0). A
+/// queue with ECN on the path (FQ-CoDel and CAKE of a home router, some mobile networks) then changes the mark of a
+/// packet in place of a drop. The BBR copy does not slow down at such a mark, and the inner TCP flows see neither the
+/// mark nor a loss, so nothing slowed an upload down until the queue was full. Without the mark the queue drops the
+/// packet, and the inner flow slows down. The marks were also a sign of this client for an observer: set on each
+/// packet until the first ACK of a relay that does not report them. macOS keeps the marks until a test there: its
+/// limit of the window by delay (P59) was measured with them.
+const SEND_ECN: bool = crate::MAC_CLIENT;
 const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// `calculate_min_window` of quinn-proto 0.11 `congestion/bbr`: 4 packets.
 const BBR_MIN_WINDOW_PACKETS: u32 = 4;
@@ -159,6 +168,12 @@ impl QuicTuning {
         transport_config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE);
         transport_config.pad_to_mtu(self.frame_padding);
         transport_config.local_ack_eliciting_threshold(LOCAL_ACK_THRESHOLD);
+        // The labs compare the two values with one program: `LAB_ECN=1` keeps the marks.
+        #[cfg(test)]
+        let send_ecn = std::env::var_os("LAB_ECN").map_or(SEND_ECN, |value| value == "1");
+        #[cfg(not(test))]
+        let send_ecn = SEND_ECN;
+        transport_config.send_ecn(send_ecn);
         if self.ack_frequency {
             let mut ack_frequency_config = AckFrequencyConfig::default();
             ack_frequency_config.ack_eliciting_threshold(VarInt::from_u32(ACK_ELICITING_THRESHOLD));
@@ -225,11 +240,21 @@ pub struct RelayConnection {
     conn: quinn::Connection,
     quic_tuning: QuicTuning,
     endpoint: RelayEndpoint,
+    /// For the send buffer that follows the rate (Ombra patch P68).
+    send_buffer: Arc<SendBufferState>,
+}
+
+/// The bytes that the connection had sent at the last look, and the request that the socket has (0: none yet, or a new
+/// socket).
+#[derive(Default)]
+struct SendBufferState {
+    sent_bytes: AtomicU64,
+    request: AtomicUsize,
 }
 
 impl RelayConnection {
     pub fn new(conn: quinn::Connection, quic_tuning: QuicTuning, endpoint: RelayEndpoint) -> Self {
-        Self { conn, quic_tuning, endpoint }
+        Self { conn, quic_tuning, endpoint, send_buffer: Arc::default() }
     }
 
     pub fn quic_tuning(&self) -> &QuicTuning {
@@ -254,7 +279,40 @@ impl RelayConnection {
     /// Moves the endpoint, and with it this connection, to `socket` (D1). quinn then uses a new connection ID of the
     /// relay and sends a PING from the new address.
     pub fn rebind(&self, socket: std::net::UdpSocket) -> std::io::Result<()> {
-        self.endpoint.rebind(socket, self.conn.remote_address())
+        self.endpoint.rebind(socket, self.conn.remote_address())?;
+        // The new socket has the buffer of `new_udp`.
+        self.send_buffer.request.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Call it one time each second, only for the connection that carries the tunnel (the connections of a relay race
+    /// share one socket). Android: gives the socket the send buffer for the bytes that the connection sent since the
+    /// last call (Ombra patch P68, `net::quic_send_buffer`). A request that is less than a quarter away from the last
+    /// one changes nothing, unless it is a limit. macOS keeps its fixed buffer: there the queue of the interface does
+    /// not count against it.
+    pub fn adapt_send_buffer(&self) {
+        if crate::MAC_CLIENT {
+            return;
+        }
+        // A lab that sets the buffer keeps it (`lab/bench.rs`).
+        #[cfg(test)]
+        if std::env::var_os("LAB_SNDBUF").is_some() {
+            return;
+        }
+        let sent = self.conn.stats().udp_tx.bytes;
+        let before = self.send_buffer.sent_bytes.swap(sent, Ordering::Relaxed);
+        let request = crate::net::quic_send_buffer(sent.saturating_sub(before));
+        let current = self.send_buffer.request.load(Ordering::Relaxed);
+        // A limit is always applied: without that, a buffer near a limit never got it.
+        if request != current && (request.abs_diff(current) > current / 4 || crate::net::is_quic_send_buffer_limit(request)) {
+            self.endpoint.set_send_buffer(request);
+            self.send_buffer.request.store(request, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(all(test, not(all(target_os = "macos", feature = "connected-udp"))))]
+    pub fn send_buffer(&self) -> usize {
+        self.endpoint.send_buffer()
     }
 
     /// Call it when this connection won the relay race (Ombra patch P62).
