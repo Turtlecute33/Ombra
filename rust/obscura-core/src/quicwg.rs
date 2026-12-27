@@ -328,6 +328,7 @@ impl WgState {
                     let wg_message = Bytes::copy_from_slice(wg_message);
                     self.keep_initiation(&wg_message);
                     wg_messages.push(wg_message);
+                    self.liveness_checker.sent_wg_message(now);
                 }
                 // Also `ConnectionExpired` after 9 minutes without a handshake: the next packet starts one.
                 TunnResult::Err(error) => {
@@ -526,6 +527,10 @@ impl QuicWgConn {
             .map_err(QuicWgConnectError::WireguardHandshake)?;
         tracing::info!(message_id = "TJ4nH30h", "connected to exit");
         let now = Instant::now();
+        let mut liveness_checker = LivenessChecker::new(LIVENESS_MTU, large_probe_mtu, client_ip_v4, ping_target_ip_v4);
+        if matches!(wg_sender, WgSender::Quic { .. }) {
+            liveness_checker = liveness_checker.with_relay_timeout(QUIC_IDLE_TIMEOUT);
+        }
         let wg_state = Mutex::new(WgState {
             wg,
             last_initiation: None,
@@ -535,7 +540,7 @@ impl QuicWgConn {
             next_wg_timers_tick: now + WG_TIMER_TICK,
             wg_timers_overdue_at: WakeInstant::now() + WG_TIMERS_OVERDUE,
             next_liveness_poll: WakeInstant::now(),
-            liveness_checker: LivenessChecker::new(LIVENESS_MTU, large_probe_mtu, client_ip_v4, ping_target_ip_v4),
+            liveness_checker,
             tick_stats: Default::default(),
             fragmenter: Default::default(),
             fragment_buffer: wg_receiver
@@ -829,7 +834,7 @@ impl QuicWgConn {
             loop {
                 let timer_result = wg_state.wg.update_timers(&mut wg_state.buffer);
                 match Self::handle_result(&self.wg_sender, timer_result) {
-                    WgOutput::MessageSent => continue,
+                    WgOutput::MessageSent => wg_state.liveness_checker.sent_wg_message(WakeInstant::now()),
                     WgOutput::Packet(_) => tracing::warn!(message_id = "nmuKdNnr", "unexpected packet during update_timers"),
                     WgOutput::Done => break,
                 }
@@ -922,7 +927,10 @@ impl QuicWgConn {
                             out_batch.push(packet);
                         }
                     }
-                    WgOutput::MessageSent => Self::send_queued_packets(wg, buffer, &self.wg_sender, tick_stats),
+                    WgOutput::MessageSent => {
+                        liveness_checker.sent_wg_message(WakeInstant::now());
+                        Self::send_queued_packets(wg, buffer, &self.wg_sender, tick_stats);
+                    }
                     WgOutput::Done => {}
                 }
             }

@@ -67,6 +67,13 @@ pub struct LivenessChecker {
     busy_probes_with_large_checks: u32,
     is_waking: bool,
     last_rx_at: Option<WakeInstant>,
+    /// The last time that a packet went to the relay or came from the exit, on the clock that goes on while the system
+    /// sleeps. It stays over a wake and a move.
+    last_exchange_at: Option<WakeInstant>,
+    /// The relay closes a connection this long after the last packet of the client. `None`: no such time is known.
+    relay_forgets_after: Option<Duration>,
+    /// At a wake or a move, the last packet was so long ago that the relay has no connection any more.
+    relay_forgot: bool,
     outstanding_pongs: VecDeque<SentPing>,
     last_ping_sent_at: Option<WakeInstant>,
     slowest_pongs: VecDeque<ReceivedPong>,
@@ -101,9 +108,41 @@ impl LivenessChecker {
             busy_probes_with_large_checks: 0,
             is_waking: false,
             last_rx_at: None,
+            last_exchange_at: None,
+            relay_forgets_after: None,
+            relay_forgot: false,
             outstanding_pongs: Default::default(),
             last_ping_sent_at: None,
             slowest_pongs: Default::default(),
+        }
+    }
+
+    /// The relay closes the connection `time` after the last packet of the client: the idle timeout of QUIC (RFC 9000,
+    /// section 10.1), which counts on the clock of the relay, also while this system sleeps. The timers of quinn stop in a
+    /// sleep, so quinn itself does not see it. macOS (Ombra Mac): after a sleep of two times `time`, the tunnel is dead at
+    /// the wake, with no wait for the probes ([`MIN_PROBE_LOST_PERIOD_AFTER_SLEEP`], 2 s), so the next connect starts that
+    /// much sooner. Android keeps the probes until a test on a phone.
+    pub fn with_relay_timeout(mut self, time: Duration) -> Self {
+        self.relay_forgets_after = Some(time);
+        self
+    }
+
+    /// Call when a WireGuard message goes to the relay that this type does not see: a handshake or a keepalive. It also
+    /// keeps the connection open at the relay.
+    pub fn sent_wg_message(&mut self, now: WakeInstant) {
+        self.last_exchange_at = Some(now);
+    }
+
+    /// Before a wake or a move changes the times. Two times the timeout: the relay starts its time again one time, when it
+    /// sends its first packet after the last one of the client, for example a packet of a server for an open connection
+    /// that comes in the sleep. That packet is at most one timeout later, so after two of them the connection is closed in
+    /// each case.
+    fn see_if_the_relay_forgot(&mut self, now: WakeInstant) {
+        if MAC_CLIENT
+            && let (Some(timeout), Some(at)) = (self.relay_forgets_after, self.last_exchange_at)
+            && now.saturating_duration_since(at) >= timeout * 2
+        {
+            self.relay_forgot = true;
         }
     }
 
@@ -148,9 +187,11 @@ impl LivenessChecker {
 
     /// Call for each packet (or batch of packets) from the exit.
     pub fn received_traffic(&mut self) {
+        let now = WakeInstant::now();
+        self.last_exchange_at = Some(now);
         if self.traffic_proves_life {
             self.probes_sent_since_received_traffic = 0;
-            self.last_rx_at = Some(WakeInstant::now());
+            self.last_rx_at = Some(now);
         }
     }
 
@@ -161,6 +202,7 @@ impl LivenessChecker {
     }
 
     fn sent_traffic_at(&mut self, now: WakeInstant) -> Option<Vec<u8>> {
+        self.last_exchange_at = Some(now);
         if self.last_ping_sent_at.is_none_or(|last_ping| now > last_ping + BUSY_PING_PERIOD) {
             // Ping is overdue. Don't wait for next poll call.
             tracing::info!(message_id = "k5jg6f3w", "liveness checker sent_traffic returning packet");
@@ -183,19 +225,25 @@ impl LivenessChecker {
     // Call after sleep. Reduces the number of lost probes needed to classify as dead until a probe succeeded. Returns a packet for sending.
     #[must_use = "the returned packet needs to be sent"]
     pub fn wake(&mut self) -> Vec<u8> {
+        self.wake_at(WakeInstant::now())
+    }
+
+    fn wake_at(&mut self, now: WakeInstant) -> Vec<u8> {
         tracing::info!(message_id = "OsZ6HBJO", "liveness checker wake called");
         // Reset state to force an "aggressive" liveness check when the user wakes the device.
         // - Higher risk of broken connection after sleep.
         // - Likely chance that something will use the network (we probably woke for a reason).
-        let now = WakeInstant::now();
+        self.see_if_the_relay_forgot(now);
         // A wake soon after a rebind must keep its guards until a probe is answered.
         // The slowest pongs also stay: on a slow mobile network the time until a probe counts as lost stays long.
         let (traffic_proves_life, busy_probes_with_large_checks) = (self.traffic_proves_life, self.busy_probes_with_large_checks);
+        let (last_exchange_at, relay_forgets_after, relay_forgot) = (self.last_exchange_at, self.relay_forgets_after, self.relay_forgot);
         let slowest_pongs = std::mem::take(&mut self.slowest_pongs);
         *self = Self::new(self.mtu, self.large_probe_mtu, self.src_ip, self.dst_ip);
         self.traffic_proves_life = traffic_proves_life;
         self.busy_probes_with_large_checks = busy_probes_with_large_checks;
         self.slowest_pongs = slowest_pongs;
+        (self.last_exchange_at, self.relay_forgets_after, self.relay_forgot) = (last_exchange_at, relay_forgets_after, relay_forgot);
         self.is_waking = true;
         // Immediately test connection after wake.
         self.send_ping(now, false)
@@ -206,7 +254,11 @@ impl LivenessChecker {
     /// packet for sending.
     #[must_use = "the returned packet needs to be sent"]
     pub fn rebind(&mut self, old_socket_reads: bool) -> Vec<u8> {
-        let probe = self.wake();
+        self.rebind_at(WakeInstant::now(), old_socket_reads)
+    }
+
+    fn rebind_at(&mut self, now: WakeInstant, old_socket_reads: bool) -> Vec<u8> {
+        let probe = self.wake_at(now);
         // A new network has a different RTT.
         self.slowest_pongs.clear();
         self.traffic_proves_life = !old_socket_reads;
@@ -221,6 +273,13 @@ impl LivenessChecker {
     }
 
     fn poll_at(&mut self, now: WakeInstant) -> LivenessCheckerPoll {
+        if self.relay_forgot {
+            tracing::error!(
+                message_id = "Gd4mWq8Z",
+                "liveness checker poll returning Dead: no packet for longer than the idle timeout of the relay"
+            );
+            return LivenessCheckerPoll::Dead;
+        }
         let (lost_probes, next_probe_loss) = self.lost_probe_count_and_time_of_next_loss(now);
         let max_lost_probes = if self.is_waking {
             MAX_ALLOWED_LOST_PROBES_AFTER_SLEEP
@@ -394,6 +453,7 @@ impl LivenessChecker {
 
     /// `busy`: the probe is sent because the tunnel carries user traffic.
     fn send_ping(&mut self, now: WakeInstant, busy: bool) -> Vec<u8> {
+        self.last_exchange_at = Some(now);
         let large = self.next_probe_is_large(busy);
         let size = self.large_probe_mtu.filter(|_| large).unwrap_or(self.mtu);
         self.last_ping_sent_at = Some(now);
@@ -764,6 +824,61 @@ mod tests {
                 LivenessCheckerPoll::LargeProbesLost => unreachable!("no large probes"),
             }
         }
+    }
+
+    /// After a night with the lid closed, the relay closed the connection hours ago. The 2 s of probes only made the wait
+    /// for the next connect longer.
+    #[cfg(all(target_os = "macos", not(feature = "phone")))]
+    #[test]
+    fn after_a_sleep_of_two_idle_timeouts_the_tunnel_is_dead_at_the_wake() {
+        const TIMEOUT: Duration = Duration::from_secs(600);
+        let checker = || LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP).with_relay_timeout(TIMEOUT);
+        let start = WakeInstant::now();
+        let is_dead = |checker: &mut LivenessChecker, now| matches!(checker.poll_at(now), LivenessCheckerPoll::Dead);
+
+        // Each kind of packet to the relay, then a sleep of 20 minutes.
+        for send in [
+            (|checker, at| drop(checker.sent_traffic_at(at))) as fn(&mut LivenessChecker, WakeInstant),
+            |checker, at| drop(checker.send_ping(at, false)),
+            |checker, at| checker.sent_wg_message(at),
+        ] {
+            let (mut slept, wake) = (checker(), start + TIMEOUT * 2);
+            send(&mut slept, start);
+            let _ = slept.wake_at(wake);
+            assert!(is_dead(&mut slept, wake));
+            // A move to another network changes nothing.
+            let _ = slept.rebind_at(wake + Duration::from_secs(1), true);
+            assert!(is_dead(&mut slept, wake + Duration::from_secs(1)));
+
+            // A shorter sleep: the relay can still have the connection, so the probes decide, in 2 s.
+            let (mut napped, wake) = (checker(), start + (TIMEOUT * 2 - Duration::from_secs(5)));
+            send(&mut napped, start);
+            let _ = napped.wake_at(wake);
+            let (probes, time) = probes_until_dead(&mut napped, wake);
+            assert!(probes == 8 && time > Duration::from_millis(1900), "{probes} probes, {time:?}");
+        }
+
+        // The Mac comes back on another network.
+        let mut moved = checker();
+        moved.sent_wg_message(start);
+        let _ = moved.rebind_at(start + TIMEOUT * 2, true);
+        assert!(is_dead(&mut moved, start + TIMEOUT * 2));
+
+        // A packet from the exit also shows a connection that the relay has.
+        let (mut heard, wake) = (checker(), WakeInstant::now() + (TIMEOUT * 2 - Duration::from_secs(5)));
+        heard.sent_wg_message(start);
+        heard.received_traffic();
+        let _ = heard.wake_at(wake);
+        assert!(!is_dead(&mut heard, wake));
+
+        // Without the time of the relay (TCP/TLS and Speed mode), and without a packet before, the probes decide.
+        let mut other = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        other.sent_wg_message(start);
+        let _ = other.wake_at(start + TIMEOUT * 2);
+        assert!(!is_dead(&mut other, start + TIMEOUT * 2));
+        let mut new = checker();
+        let _ = new.wake_at(start + TIMEOUT * 2);
+        assert!(!is_dead(&mut new, start + TIMEOUT * 2));
     }
 
     #[cfg(all(target_os = "macos", not(feature = "phone")))]
