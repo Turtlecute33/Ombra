@@ -169,6 +169,9 @@ phone = []
 relay-pq = []
 # macOS only: the QUIC socket is connected to the relay (Ombra patch P62, src/relay_socket.rs). Less CPU for each packet.
 connected-udp = []
+# macOS only: the limit of the window by delay stays on a link whose rate changes (Ombra patch P64, src/bbr/delay_cap.rs).
+# A shorter ping during an upload on such a link, and less rate on a link with much jitter (rust/UPSTREAM.md).
+delay-cap-dips = []
 gui = ["dep:gtk4", "dep:libadwaita", "dep:webkit6"]
 
 # quinn-proto 0.11.19 from crates.io with the Ombra patches Q1.. (rust/UPSTREAM.md, "quinn-proto"). To see the

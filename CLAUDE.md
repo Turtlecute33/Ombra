@@ -30,6 +30,10 @@ Filters: `lab::bench::bench_padding` (the CPU time for each GB and the delay of 
   that of the Android app.
 - The labs have no utun, no `pf`, no TUN of the VPN service and no real relay. A lab result does not close an owner
   test of the app.
+- For a change of the congestion control of Ombra Mac (`bbr/delay_cap.rs`), run the link scenarios with `LAB_UTUN=1`,
+  which puts the stand-in for the utun with its backpressure in front of the tunnel, as the Mac daemon has it. Always
+  include `lab::lab_dips` (a link whose rate changes) and `lab::lab_jitter`: a change that helps one of them can cost
+  rate in the other (P64 in `rust/UPSTREAM.md`).
 - Write each number as an estimate, with the command and the date, in `docs/research/`. Raw output stays in `build/`.
 
 The far end of the LAN lab is `rust/lab-relay`: the container `ombra-lab` in `~/docker/ombra-lab` on the home server.

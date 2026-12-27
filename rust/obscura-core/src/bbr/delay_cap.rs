@@ -12,6 +12,12 @@
 //!   the delay is not ours. If not, the link is slower now.
 //! - The RTT is short and the window is full: the window grows.
 //!
+//! A test tells something only when nothing else changed in its period. The rate of a radio link falls for some 10 ms
+//! again and again (other stations, a scan), and then comes back by itself: in such a period the RTT is longer and the rate
+//! is lower than the step can make them, or the rate is higher. Such a period counts as a delay that is not our queue, the
+//! RTT with our queue becomes the base, and the limit is off for 2 to 16 s after each dip (`lab_dips`). With the cargo
+//! feature `delay-cap-dips` (Ombra patch P64, `judge_through_dips`) such a step is undone and tells nothing.
+//!
 //! The inner TCP flows find their limit at the datagram queue of quinn, which drops the oldest packets, and no longer
 //! at a full buffer of the network.
 
@@ -35,6 +41,11 @@ const MIN_PERIOD: Duration = Duration::from_millis(50);
 /// How long an RTT that is not our queue counts as the base, without a step down. The time doubles until a step down
 /// makes the queue short without a loss of rate.
 const FIRST_HOLD: Duration = Duration::from_secs(2);
+/// The time without a step down after one whose period had a change of the link. The base RTT stays.
+const AFTER_A_CHANGE: Duration = Duration::from_millis(250);
+/// Ombra patch P64: the way to judge a step that a dip of the rate of the link does not confuse (`judge_through_dips`). It
+/// is behind a cargo feature until a test on a real link: on a link with much jitter it costs rate (`lab_jitter`).
+const THROUGH_DIPS: bool = cfg!(feature = "delay-cap-dips");
 const MAX_HOLD: Duration = Duration::from_secs(16);
 /// Below this rate (0.5 Mbit/s) there is no step down: [`MIN_CAP_PACKETS`] are then more than 0.3 s of data, and a
 /// period has only some packets. Before Ombra patch P63 it was 4 Mbit/s, because a smaller window moved the queue into
@@ -63,7 +74,7 @@ pub(super) struct DelayCap {
 /// The change of the window that the current period tests, and what the period before it measured.
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    Up { rate: f64 },
+    Up { cap: u64, rate: f64 },
     Down { cap: u64, rtt: Duration, rate: f64, part: f64 },
 }
 
@@ -155,27 +166,13 @@ impl DelayCap {
         let queue = MIN_QUEUE.max(self.base_rtt.mul_f64(QUEUE_PER_RTT));
         let longest_rtt = self.base_rtt + queue;
         let is_short = rtt <= longest_rtt;
-        match step {
-            Some(Step::Down { cap, rtt: rtt_before, rate: rate_before, part }) => {
-                // Half of the effect that the step has when the queue is ours, or not.
-                let half = (1.0 + part) / 2.0;
-                if rate < rate_before * half || (!is_short && rtt > rtt_before.mul_f64(half)) {
-                    self.cap = cap;
-                    self.not_our_queue(now, rtt, mostly_receives);
-                    return;
-                }
-                if is_short {
-                    self.next_hold = FIRST_HOLD;
-                }
-            }
-            Some(Step::Up { rate: rate_before }) if !is_short => {
-                if rate > rate_before * SAME_RATE {
-                    self.not_our_queue(now, rtt, mostly_receives);
-                    return;
-                }
-                self.best_rate = rate;
-            }
-            _ => {}
+        let ended = match step {
+            Some(step) if THROUGH_DIPS => self.judge_through_dips(now, step, rtt, rate, is_short, mostly_receives),
+            Some(step) => self.judge(now, step, rtt, rate, is_short, mostly_receives),
+            None => false,
+        };
+        if ended {
+            return;
         }
         if is_short {
             if period.limited {
@@ -196,8 +193,8 @@ impl DelayCap {
             return;
         }
         if rate * SAME_RATE < self.best_rate {
+            self.step = Some(Step::Up { cap: self.cap, rate });
             self.cap = scale(self.cap, STEP_UP);
-            self.step = Some(Step::Up { rate });
             return;
         }
         if mostly_receives {
@@ -218,6 +215,84 @@ impl DelayCap {
         self.step = Some(Step::Down { cap: self.cap, rtt, rate, part });
         // The bytes that the path held, without those that it dropped.
         self.cap = ((rate * rtt.as_secs_f64() * part) as u64).max(MIN_CAP_PACKETS * mtu);
+    }
+
+    /// What the step of the period before tells (Ombra patch P59). True: the period needs no more work.
+    fn judge(&mut self, now: Instant, step: Step, rtt: Duration, rate: f64, is_short: bool, mostly_receives: bool) -> bool {
+        match step {
+            Step::Down { cap, rtt: rtt_before, rate: rate_before, part } => {
+                // Half of the effect that the step has when the queue is ours, or not.
+                let half = (1.0 + part) / 2.0;
+                if rate < rate_before * half || (!is_short && rtt > rtt_before.mul_f64(half)) {
+                    self.cap = cap;
+                    self.not_our_queue(now, rtt, mostly_receives);
+                    return true;
+                }
+                if is_short {
+                    self.next_hold = FIRST_HOLD;
+                }
+            }
+            Step::Up { rate: rate_before, .. } if !is_short => {
+                if rate > rate_before * SAME_RATE {
+                    self.not_our_queue(now, rtt, mostly_receives);
+                    return true;
+                }
+                self.best_rate = rate;
+            }
+            Step::Up { .. } => {}
+        }
+        false
+    }
+
+    /// The same for a link whose rate changes (Ombra patch P64, cargo feature `delay-cap-dips`): a step tells something
+    /// only when nothing else changed in its period.
+    fn judge_through_dips(&mut self, now: Instant, step: Step, rtt: Duration, rate: f64, is_short: bool, mostly_receives: bool) -> bool {
+        match step {
+            Step::Down { cap, rtt: rtt_before, rate: rate_before, part } => {
+                // Half of the effect that the step has when the queue is ours, or not.
+                let half = (1.0 + part) / 2.0;
+                let (rtt_fell, rate_fell) = (rtt <= rtt_before.mul_f64(half), rate < rate_before * half);
+                if is_short {
+                    // The queue is gone with the step: it was ours, and the window stays. The rate can be lower for a
+                    // moment, because the inner flows slow down when the tunnel holds their packets. In `judge`, a lower
+                    // rate undoes such a step, the flows fill the path again, and the next step holds them again.
+                    self.next_hold = FIRST_HOLD;
+                } else if rate_fell || !rtt_fell {
+                    self.cap = cap;
+                    // A delay that is not our queue stays as it was, and the rate falls as the window or not at all. A
+                    // longer RTT or a much lower rate is a change of the link in this period, for example a dip of a radio
+                    // link: the step tells nothing, and the next one waits a moment.
+                    if rtt <= rtt_before.mul_f64(SAME_RATE) && rate * SAME_RATE >= rate_before * part {
+                        self.not_our_queue(now, rtt, mostly_receives);
+                    } else {
+                        self.hold = Some(now + AFTER_A_CHANGE);
+                    }
+                    return true;
+                }
+            }
+            Step::Up { cap, rate: rate_before } if !is_short => {
+                let rose = rate > rate_before * SAME_RATE;
+                if rose && rate <= rate_before * STEP_UP * SAME_RATE {
+                    // The window was the limit, as on a path that became longer. Up again at once, until the link carries
+                    // what it did before. Then a step down tells if the delay is our queue. The end of a dip can look the
+                    // same, so this is no proof that the delay is not ours.
+                    if rate * SAME_RATE < self.best_rate {
+                        self.step = Some(Step::Up { cap: self.cap, rate });
+                        self.cap = scale(self.cap, STEP_UP);
+                        return true;
+                    }
+                } else {
+                    // No more rate: the link is slower now. Or more than the step can give: the rate of the link came back
+                    // by itself, as after a dip. The larger window only makes the queue longer.
+                    self.cap = cap;
+                    if !rose {
+                        self.best_rate = rate;
+                    }
+                }
+            }
+            Step::Up { .. } => {}
+        }
+        false
     }
 
     fn not_our_queue(&mut self, now: Instant, rtt: Duration, mostly_receives: bool) {
@@ -307,10 +382,69 @@ mod tests {
             }
             (acked_in_all as f64 / (rate * time.as_secs_f64()), longest_queue)
         }
+
+        /// The link carries nothing for `time`, as a radio link in a dip: each packet that waits in its queue gets to the
+        /// other side that much later.
+        #[cfg(feature = "delay-cap-dips")]
+        fn stop(&mut self, time: Duration, rtt: Duration) {
+            self.link_free = self.link_free.max(self.now) + time;
+            for (_, ack) in &mut self.sent {
+                if *ack > self.now + rtt {
+                    *ack += time;
+                }
+            }
+        }
     }
 
     const fn secs(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[cfg(feature = "delay-cap-dips")]
+    const fn millis(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    /// A radio link stops for some 10 ms again and again, and then has its rate again. Before, the period of a stop looked as
+    /// a path whose delay is not our queue: the limit was off for 2 to 16 s after each one, and the queue was as long as what
+    /// the apps offer (0.6 s here).
+    #[cfg(feature = "delay-cap-dips")]
+    #[test]
+    fn a_link_that_stops_for_a_moment_again_and_again_keeps_its_short_queue() {
+        const STOP: Duration = millis(40);
+        let rate = FAST / 8.0;
+        let mut upload = Upload::new();
+        upload.run(secs(20), rate, RTT, 0.0);
+        let mut used_in_all = 0.0;
+        for cycle in 0..20 {
+            upload.stop(STOP, RTT);
+            let (used, queue) = upload.run(millis(960), rate, RTT, 0.0);
+            used_in_all += used * 0.96 / 20.0;
+            // The packets of the stop itself wait that long.
+            assert!(queue < STOP + millis(25), "cycle {cycle}: {queue:?}");
+        }
+        assert!(used_in_all > 0.9, "{used_in_all}");
+        // No stop any more: the queue is short at once, and not only after a hold.
+        let (used, queue) = upload.run(secs(1), rate, RTT, 0.0);
+        assert!(used > 0.95, "{used}");
+        assert!(queue < millis(25), "{queue:?}");
+    }
+
+    /// The rate of a radio link falls to a part for a moment, again and again.
+    #[cfg(feature = "delay-cap-dips")]
+    #[test]
+    fn a_link_with_dips_of_its_rate_keeps_its_short_queue() {
+        let rate = FAST / 8.0;
+        let mut upload = Upload::new();
+        upload.run(secs(20), rate, RTT, 0.0);
+        for cycle in 0..40 {
+            upload.run(millis(60), rate * 0.4, RTT, 0.0);
+            let (_, queue) = upload.run(millis(440), rate, RTT, 0.0);
+            assert!(queue < millis(80), "cycle {cycle}: {queue:?}");
+        }
+        let (used, queue) = upload.run(secs(1), rate, RTT, 0.0);
+        assert!(used > 0.95, "{used}");
+        assert!(queue < millis(25), "{queue:?}");
     }
 
     /// Without the limit the queue is 4 MB: 69 ms at 400 Mbit/s, and 1.6 s after the link became slower.
