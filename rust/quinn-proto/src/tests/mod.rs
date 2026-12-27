@@ -3986,6 +3986,41 @@ fn min_mtu_limits_application_loss_probes() {
     pair.drive();
 }
 
+/// Ombra patch Q5 (rust/UPSTREAM.md). The buffer of a loss probe has the minimum MTU. With `pad_to_mtu`, a probe that holds
+/// only a PING must fill it: before, it went out with its real size of some 10 bytes.
+#[test]
+fn pad_to_mtu_pads_a_small_loss_probe_to_the_min_mtu() {
+    let _guard = subscribe();
+    const MIN_MTU: u16 = 1280;
+    const MTU: u16 = 1452;
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(MTU)
+        .min_mtu(MIN_MTU)
+        .mtu_discovery_config(None)
+        .pad_to_mtu(true);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.drive(pair.time, pair.server.addr);
+    assert_eq!(pair.client.outbound.len(), 1);
+    assert_eq!(pair.client.outbound[0].0.size, usize::from(MTU));
+    pair.client.outbound.clear();
+
+    pair.time = pair.client.next_wakeup().unwrap();
+    let now = pair.time;
+    let client = pair.client_conn_mut(client_ch);
+    client.handle_timeout(now);
+    let mut buf = Vec::new();
+    let transmit = client.poll_transmit(now, 1, &mut buf).unwrap();
+    assert_eq!(transmit.size, usize::from(MIN_MTU));
+    assert_eq!(buf.len(), usize::from(MIN_MTU));
+    pair.drive();
+}
+
 #[test]
 fn pad_server_initial_to_min_mtu() {
     let _guard = subscribe();

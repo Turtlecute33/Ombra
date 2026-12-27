@@ -931,8 +931,12 @@ impl Connection {
             // path MTU.
             // Loss probes are the only packets for which we might grow `buf_capacity`
             // by less than `segment_size`.
-            if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
-                builder.pad_to(segment_size as u16);
+            //
+            // Ombra patch Q5 (rust/UPSTREAM.md): such a probe is padded to its own buffer, which
+            // has `min_mtu`. quinn left it without padding, so with `pad_to_mtu` and an MTU above
+            // `min_mtu`, a probe went out with the real size of what it holds.
+            if pad_datagram_to_mtu {
+                builder.pad_to((buf_capacity - datagram_start).min(segment_size) as u16);
             }
 
             let last_packet_number = builder.exact_number;

@@ -17,7 +17,7 @@ Host tests: `cd rust/obscura-core && cargo test --locked --offline`.
 
 ## Our patches
 
-One commit per patch, on top of the vendor commit. Each patch touches only `rust/obscura-core`, except Q1 to Q4,
+One commit per patch, on top of the vendor commit. Each patch touches only `rust/obscura-core`, except Q1 to Q5,
 which are in `rust/quinn-proto`.
 The JSON protocol stays upstream-compatible: every new field has a serde default.
 
@@ -109,6 +109,7 @@ copy from crates.io in a second step. After a quinn update, copy the new crate a
 | Q2 | `config/transport.rs` `local_ack_eliciting_threshold`, `connection/spaces.rs`, `connection/mod.rs`: the number of ack-eliciting 1-RTT packets that this endpoint receives before it must send an ACK at once (quinn: fixed at 1, which is an ACK for each second packet, in its own packet when no data is ready). With a threshold above 1 the ACK also goes a quarter of the round-trip time after the second packet (at least 1 ms; the first packet keeps `max_ack_delay`), so that a peer with a congestion window below the threshold waits only that long, and there are never more ACKs than with the fixed value. A packet out of order still gets its ACK at once, and an ACK_FREQUENCY frame of the peer replaces the policy. The core sets 10 (P52). |
 | Q3 | `connection/mod.rs` `local_address_changed` (the move to a new socket, `Endpoint::rebind`): the PING goes out at once as a loss probe, and the probe timeout starts again from its first value. Packets that were sent while the old path was dead are still in flight, so the congestion window can be full, and the timeout doubled for each of them. The PING and the liveness probe of P4 then waited for the next timeout, some seconds away, the new path looked dead, and the tunnel connected again in place of the move. Test `after_a_dead_path_a_move_to_a_new_socket_sends_at_once` in `quicwg.rs` (without the patch it failed in 3 of 3 runs). |
 | Q4 | `congestion.rs`, `connection/mod.rs`: two more methods of the `Controller` trait, both with a default that changes nothing. `on_received` gives the controller the number of received bytes before each `on_end_acks`, and `pacing_window` is the window for the pacer (a value above `u32::MAX` turns the pacer off). Only P59 uses them. Test `the_congestion_controller_gets_the_number_of_received_bytes` in `quicwg.rs`. |
+| Q5 | `connection/mod.rs` `poll_transmit`: with `pad_to_mtu`, a loss probe is padded to its own buffer, which has the minimum MTU. quinn pads a datagram only when its buffer has the full segment size, and the buffer of a probe is smaller as soon as the MTU is above the minimum, so that a probe gets through after the path MTU became smaller. Such a probe then went out with the real size of what it holds: a PING had 36 bytes. With the MTU floor (the first relay race) the two sizes are equal, so this was only in a tunnel of the second race (`StartLarge`) or of `Discover` above 1200 bytes. Test `pad_to_mtu_pads_a_small_loss_probe_to_the_min_mtu` in `src/tests/mod.rs` (it failed before the patch; quinn's 313 tests pass with it). |
 
 
 The Kotlin side of the JNI contract is in `docs/DESIGN.md` section 4, with the 5-argument
