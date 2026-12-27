@@ -61,7 +61,8 @@ usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { print substr($0, 3) }' $SELF; e
 # $4: cargo features.
 build() {
   local tree=$1 target=$2 device=$3 exe
-  local -a features=(${4:+--features $4})
+  # Two words: zsh does not split the result of one expansion.
+  local -a features=(${4:+--features} ${4:+$4})
   local -a cargo=(cargo test)
   if (( device )); then
     export ANDROID_NDK_HOME=$SDK_DIR/ndk/$NDK_VERSION

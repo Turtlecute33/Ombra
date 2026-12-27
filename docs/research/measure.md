@@ -112,8 +112,8 @@ end program on the Mac itself.
 | Download 25 Mbit/s | 24.4 s | 22.0 s |
 | Download 100 Mbit/s | 7.1 s | 8.9 s |
 
-On Wi-Fi the link is the limit of the `max` cases, so their CPU time for each GB is not the cost at full load. No QUIC
-packet and no ping was lost.
+On Wi-Fi the client is not the limit of the `max` cases, so their CPU time for each GB is not the cost at full load. No
+QUIC packet and no ping was lost. MS-6 shows that the limit of `upload max` is the far end and not the link.
 
 MS-4 [V] The noise of the LAN lab: the same client code on both sides (`ab -r HEAD`, 5 rounds, one run of 5 s for each
 case, the Mac on Wi-Fi, 2026-12-27). Of 91 numbers, none was "clear". The medians of the two sides were this far apart:
@@ -133,6 +133,39 @@ and more rounds, or the loopback interface [H].
 
 MS-5 [V] From the Android emulator (through the network of the Mac) the far end answered too: a download at
 25 Mbit/s ran without a failed tunnel. This shows only that the path of `-d -r` works.
+
+MS-6 [V] The connected QUIC socket (P62, C2 of Ombra Mac) against the same code without it:
+`LAB_REPEATS=1 LAB_FEATURES=connected-udp scripts/lab.zsh ab -r HEAD 5 lab::bench::bench_padding`, runs of 8 s, the Mac
+on Wi-Fi, 2026-12-27. The numbers of the test were fixed before the run: the ping during `upload max`, its rate, and the
+client CPU for each GB. Medians and ranges of 5 runs for each side, without the socket and with it:
+
+| Case | Number | Without | With | Change |
+|---|---|---|---|---|
+| Upload max | rate, Mbit/s | 196 [178 .. 223] | 188 [173 .. 216] | the ranges overlap |
+| | ping p50, ms | 8.8 [7.9 .. 9.7] | 8.4 [7.8 .. 8.9] | the ranges overlap |
+| | ping p95, ms | 14.6 [13.5 .. 16.4] | 14.7 [13.4 .. 15.5] | the ranges overlap |
+| | client CPU for each GB, s | 11.8 [11.0 .. 14.0] | 11.6 [8.6 .. 13.8] | the ranges overlap |
+| Download max | client CPU for each GB, s | 8.9 [8.2 .. 9.0] | 7.6 [7.3 .. 8.6] | -15 %, the ranges overlap |
+| Upload 10 Mbit/s | client CPU for each GB, s | 79.6 [70.2 .. 81.8] | 45.2 [35.9 .. 48.2] | -43 %, clear |
+| | ping p50, ms | 3.97 [3.77 .. 4.21] | 3.53 [3.45 .. 3.65] | -11 %, clear |
+| Download 25 Mbit/s | client CPU for each GB, s | 39.8 [38.3 .. 43.5] | 27.8 [26.0 .. 28.6] | -30 %, clear |
+| Download 100 Mbit/s | client CPU for each GB, s | 10.5 [9.4 .. 10.8] | 8.2 [7.3 .. 8.6] | -21 %, clear |
+| Idle, a ping each 10 ms | client CPU, % of one core | 2.31 [2.24 .. 2.48] | 1.54 [1.51 .. 1.70] | -34 %, clear |
+
+No tunnel failed. So on a real interface the socket gives its CPU gain at the rates of each day, and the ping during a
+full upload is the same. **But this run does not answer the question of PF-32** (a stop of the flow by the kernel while
+the queue of the interface is full): the counters of the Wi-Fi queue did not change in the 10 runs, which moved about
+2.7 million packets up. Before and after: `flow control: 45`, `early: 82899` (`netstat -qq -I en0`, class BE). So the
+queue of the Mac was never full: the far end was the limit of `upload max`, not the link (MS-3 said "the link"). The
+lost units and the lost QUIC packets of each run (8 to 170) were lost behind the Mac. A likely cause [H]: the far end
+has the default receive buffer of Linux, about 208 KiB, which holds about 90 full-size packets, and a relay thread that
+is late for 5 ms at 200 Mbit/s fills it. To test: `SO_RCVBUF` of 8 MiB in `rust/lab-relay/src/main.rs` (with
+`net.core.rmem_max` on the server), a log line with the size that it got, a new deploy, and this comparison again with
+the two counters before and after each side. Only when `flow control` goes up with the socket does the lab show what
+PF-32 saw.
+
+MS-7 [V] `scripts/lab.zsh` gave cargo the words `--features connected-udp` as one argument, so `LAB_FEATURES` never
+worked, and no run before 2026-12-27 compared a feature. The line of `build` is corrected.
 
 ## 4. The real link
 
@@ -180,5 +213,9 @@ Ethernet, the LAN with Wi-Fi, a test relay on a VPS, the real relay.
 - `bench.zsh` ran only on the loopback interface of the Mac and from the Android emulator, and its `serve` command only
   with stand-ins for `ssh` and `scp`. It did not run through a real relay.
 - The far end is test code. A device of the LAN can send it packets, so the container has the limits of section 3.
+- `upload max` with `-r` is limited by the far end, not by the queue of the Mac (MS-6). Until the far end has a larger
+  receive buffer, this case cannot show what a full interface queue does.
+- The link lab has `lab_dips` since 2026-12-27: a link whose rate falls for a moment again and again. All other links
+  of the lab have a constant rate, and a fault of the limit of the window by delay did not show on them (P64).
 - When the behaviour of the exit changes, change the number in the labels of `SeededKeys` (`exit.rs`): an old far end
   then refuses the client, and the error names the cause.

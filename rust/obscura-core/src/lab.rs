@@ -95,6 +95,16 @@ struct Dir {
     jitter_ms: u64,
     /// Larger datagrams are dropped, as on a path with a small MTU that drops instead of sending an ICMP error.
     max_datagram: usize,
+    /// The rate falls for a moment again and again, as on a radio link with other stations.
+    dip: Option<Dip>,
+}
+
+/// Each `every_ms`, the link has `percent` of its rate for `for_ms`. 0 percent is a stop.
+#[derive(Clone, Copy, Debug)]
+struct Dip {
+    every_ms: u64,
+    for_ms: u64,
+    percent: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,7 +124,7 @@ impl Link {
     const fn uplink(mbit: u64, rtt_ms: u64, buffer_ms: u64) -> Self {
         let half = rtt_ms / 2;
         Self {
-            up: Dir { mbit, delay_ms: half, buffer_ms, loss_permille: 0, jitter_ms: 0, max_datagram: usize::MAX },
+            up: Dir { mbit, delay_ms: half, buffer_ms, loss_permille: 0, jitter_ms: 0, max_datagram: usize::MAX, dip: None },
             down: Dir {
                 mbit: 2000,
                 delay_ms: rtt_ms - half,
@@ -122,6 +132,7 @@ impl Link {
                 loss_permille: 0,
                 jitter_ms: 0,
                 max_datagram: usize::MAX,
+                dip: None,
             },
         }
     }
@@ -137,6 +148,13 @@ impl Link {
     const fn jitter(mut self, ms: u64) -> Self {
         self.up.jitter_ms = ms;
         self.down.jitter_ms = ms;
+        self
+    }
+
+    /// Dips of the rate in both directions, at the same times: the air of a radio link is one for both.
+    const fn dips(mut self, every_ms: u64, for_ms: u64, percent: u64) -> Self {
+        self.up.dip = Some(Dip { every_ms, for_ms, percent });
+        self.down.dip = self.up.dip;
         self
     }
 
@@ -236,7 +254,8 @@ async fn shape(
     mut random: StdRng,
 ) {
     let mut queue = VecDeque::<(Instant, Vec<u8>)>::new();
-    let (mut next_free, mut last_due) = (Instant::now(), Instant::now());
+    let start = Instant::now();
+    let (mut next_free, mut last_due) = (start, start);
     let mut buffer = vec![0u8; 65536];
     loop {
         let due = queue.front().map(|(at, _)| *at);
@@ -254,7 +273,17 @@ async fn shape(
                     drops.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                next_free += Duration::from_nanos(len as u64 * 8_000 / dir.mbit);
+                // The rate at the moment when the link starts to send this datagram.
+                let mut mbit = dir.mbit;
+                if let Some(dip) = dir.dip {
+                    let since_dip = (next_free - start).as_millis() as u64 % dip.every_ms;
+                    if since_dip < dip.for_ms && dip.percent == 0 {
+                        next_free += Duration::from_millis(dip.for_ms - since_dip);
+                    } else if since_dip < dip.for_ms {
+                        mbit = (mbit * dip.percent / 100).max(1);
+                    }
+                }
+                next_free += Duration::from_nanos(len as u64 * 8_000 / mbit);
                 bytes.fetch_add(len as u64, Ordering::Relaxed);
                 let jitter = Duration::from_micros(random.gen_range(0..=dir.jitter_ms * 1000));
                 last_due = last_due.max(next_free + Duration::from_millis(dir.delay_ms) + jitter);
@@ -819,6 +848,34 @@ async fn lab_outage() {
         ],
     )
     .await;
+}
+
+/// A link whose rate falls for a moment again and again, as Wi-Fi with other stations, behind the utun of the Mac. The limit
+/// of the window by delay must not take such a dip for a path that changed (`bbr/delay_cap.rs`): the ping during the upload
+/// must stay near the one without dips. `LAB_CASES` is a part of the names of the cases that run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "speed lab, about 2 min"]
+async fn lab_dips() {
+    for (name, link) in [
+        ("50 Mbit/s up, RTT 10 ms, buffer 300 ms, dips of the rate", Link::uplink(50, 10, 300)),
+        ("300 Mbit/s up, RTT 11 ms, buffer 80 ms, dips of the rate", Link::uplink(300, 11, 80)),
+    ] {
+        if !name.contains(&std::env::var("LAB_CASES").unwrap_or_default()) {
+            continue;
+        }
+        run_with(
+            name,
+            Opts { utun: Some(true), ..STEALTH },
+            &[
+                phase("idle", 2, link, 0, false),
+                phase("4 flows, no dip", 10, link, 4, false),
+                phase("4 flows, a stop of 40 ms each 1 s", 15, link.dips(1000, 40, 0), 4, true),
+                phase("4 flows, 60 ms at 40 % each 0.5 s", 15, link.dips(500, 60, 40), 4, true),
+                phase("4 flows, no dip again", 10, link, 4, true),
+            ],
+        )
+        .await;
+    }
 }
 
 /// A shallow buffer of 10 ms, as on some fibre and cable links.
