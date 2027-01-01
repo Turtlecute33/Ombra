@@ -171,6 +171,29 @@ impl DelayCap {
             Some(step) => self.judge(now, step, rtt, rate, is_short, mostly_receives),
             None => false,
         };
+        // `LAB_CAP_TRACE=1`: one line for each period, for a lab run.
+        #[cfg(test)]
+        if std::env::var_os("LAB_CAP_TRACE").is_some() {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            eprintln!(
+                "CAP t={:.3} rtt={:.1} base={:.1} min={:.1} rate={:.2} best={:.2} cap_kb={} limited={} receives={} step={:?} ended={} hold={:?}",
+                now.duration_since(*START.get_or_init(|| now)).as_secs_f64(),
+                rtt.as_secs_f64() * 1e3,
+                self.base_rtt.as_secs_f64() * 1e3,
+                self.min_rtt.as_secs_f64() * 1e3,
+                rate * 8e-6,
+                self.best_rate * 8e-6,
+                if self.cap == u64::MAX { 0 } else { self.cap / 1000 },
+                u8::from(period.limited),
+                u8::from(mostly_receives),
+                step.map(|step| match step {
+                    Step::Up { .. } => "up",
+                    Step::Down { .. } => "down",
+                }),
+                u8::from(ended),
+                self.hold.map(|hold| hold.saturating_duration_since(now).as_millis()),
+            );
+        }
         if ended {
             return;
         }

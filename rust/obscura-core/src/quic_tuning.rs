@@ -310,6 +310,17 @@ impl RelayConnection {
         }
     }
 
+    /// Call it one time each second, only for the connection that carries the tunnel. Ombra Mac: moves the connection to
+    /// a new socket when the fixed address of its socket is not the source address of now (Ombra patch P74,
+    /// `net::udp_bind_address`). True: it moved, and the caller sends a probe as after each move.
+    pub fn follow_source_address(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(socket) = self.endpoint.socket_for_the_address_of_now() {
+            return self.rebind(socket).is_ok();
+        }
+        false
+    }
+
     #[cfg(all(test, not(all(target_os = "macos", feature = "connected-udp"))))]
     pub fn send_buffer(&self) -> usize {
         self.endpoint.send_buffer()

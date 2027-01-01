@@ -5,6 +5,8 @@
 #
 #   scripts/lab.zsh run [-d] [-r] <test filter>                 one build: the working tree
 #   scripts/lab.zsh ab [-d] [-r] <git ref> <rounds> <filter>... two builds in turn (ref, tree, tree, ref, ...), then compare
+#   scripts/lab.zsh env [-d] [-r] <rounds> <settings A> <settings B> <filter>...
+#                                                              one build, two sets of options in turn, then compare
 #   scripts/lab.zsh compare <base file> <new file>             the table for two files of lab output
 #   scripts/lab.zsh relay <ssh target> [address]               put the far end of -r on a server with Docker, or update it
 #
@@ -22,6 +24,10 @@
 #     on UDP port 47810. The address and the key are in build/lab-relay: the exit answers only a client with this key.
 # ab: the ref is built in a temporary worktree with the lab files of the working tree, so that both sides are measured
 #     in the same way. This fails when the ref does not have the functions that the lab files call.
+# env: the working tree with two sets of options, each one a list of NAME=value with spaces between, for example
+#     scripts/lab.zsh env 5 "LAB_IFACE=lo0 LAB_BIND=0" "LAB_IFACE=lo0 LAB_BIND=127.0.0.1" lab::bench::bench_padding
+#     An empty list ("") is the build as it is. Both sides are one program, so only the options are different, and no
+#     second build changes the result. Use it for each change that has an option in the lab.
 # compare: for each case, phase and number, the median and the range of each side and the change of the median.
 #     "clear": 5 or more runs on each side and the two ranges do not overlap (by chance in less than 1 of 100
 #     comparisons of equal builds). Any other change can be noise. tunnel_ended counts the runs whose tunnel failed.
@@ -92,11 +98,16 @@ build() {
 # Runs the test filter $3 of the binary $1 (on the device: the pushed name $1), and appends the output to $2.
 run() {
   local exe=$1 out=$2 filter=$3 device=$4 name
-  local -a env=()
+  # The settings of one side of "env": they come after the options of the caller, and win.
+  local -a env=() side_env=(${=5:-})
   # On the device the words go through a shell again: a value such as "upload max" needs its quotes there.
   for name in $LAB_ENV; do
     [[ -n ${(P)name:-} ]] || continue
     if (( device )); then env+=("$name=${(qq)${(P)name}}"); else env+=("$name=${(P)name}"); fi
+  done
+  for name in $side_env; do
+    [[ $name == [A-Z_]*=* ]] || die "not NAME=value: $name"
+    if (( device )); then env+=("${name%%=*}=${(qq)${name#*=}}"); else env+=($name); fi
   done
   local -a args=($filter --exact --ignored --nocapture --test-threads=1)
   if (( device )); then
@@ -228,6 +239,36 @@ case $command in
     done
     print -- "base = $ref, new = the working tree, $rounds rounds of $filters${side:+ on $ANDROID_SERIAL}"
     compare $out/base.txt $out/new.txt
+    print -- "\nraw output: $out"
+    ;;
+  env)
+    (( $# >= 4 )) || usage
+    readonly rounds=$1 settings_a=$2 settings_b=$3
+    readonly -a filters=(${@:4})
+    exe=$(build $REPO_DIR $TARGET_ROOT/new-${side:-host} $device "${LAB_FEATURES:-}")
+    if (( device )); then
+      trap cleanup EXIT; trap 'cleanup; exit 130' INT TERM HUP
+      push $exe new; exe=new
+    fi
+    readonly out=$TARGET_ROOT/env-$(date +%Y%m%d-%H%M%S)
+    mkdir -p $out
+    print -r -- "A: $settings_a" >$out/settings.txt; print -r -- "B: $settings_b" >>$out/settings.txt
+    # The order changes in each round, as in "ab".
+    for round in {1..$rounds}; do
+      for filter in $filters; do
+        for turn in 1 2; do
+          if (( (round + turn) % 2 == 0 )); then
+            print -u2 -- "==> round $round of $rounds, $filter: A ($settings_a)"
+            run $exe $out/a.txt $filter $device $settings_a >/dev/null
+          else
+            print -u2 -- "==> round $round of $rounds, $filter: B ($settings_b)"
+            run $exe $out/b.txt $filter $device $settings_b >/dev/null
+          fi
+        done
+      done
+    done
+    print -- "A = ($settings_a), B = ($settings_b), $rounds rounds of $filters${side:+ on $ANDROID_SERIAL}"
+    compare $out/a.txt $out/b.txt
     print -- "\nraw output: $out"
     ;;
   compare)

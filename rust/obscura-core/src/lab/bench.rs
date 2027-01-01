@@ -30,6 +30,13 @@
 //! interface, as far as the send buffer permits, and the default timeout would hide a queue of more than 250 ms.
 //! `LAB_CLIENT_CPU=n` (Linux, Android) keeps the client thread on CPU n and the other threads off it: on a phone with
 //! fast and slow cores the CPU time of the same work changes with the core.
+//! `LAB_CLIENT_QOS=utility` (macOS) gives the client thread the class that the efficiency cores take first, in place of
+//! the class of the performance cores. `background` is the lowest class.
+//! macOS: the kernel counts the instructions, the cycles and the energy of the client thread (`ThreadCounts`). The
+//! instructions for each byte do not change with the core or its clock frequency, so they repeat far better than the
+//! CPU time at a fixed rate. `client_mw` is the mean power of the client thread, as the kernel estimates it,
+//! `client_fast_core_pct` is the part of its CPU time on the performance cores, and `client_in_kernel_pct` the part in
+//! system calls.
 //! The numbers are estimates for one machine: compare builds on the same machine, with the runs in turn. The CPU
 //! time at a fixed rate changes with the core and its clock frequency. A `max` case shows the limit of the client
 //! only when `client_cpu_pct` is near 100: on a phone the test relay, which runs on the other cores, is the limit of
@@ -386,9 +393,17 @@ fn runtime(name: &str, workers: usize, client: bool) -> Runtime {
 /// Linux and Android with `LAB_CLIENT_CPU`: the client thread on that CPU and all other threads off it.
 fn place_thread(client: bool) {
     #[cfg(target_os = "macos")]
-    // SAFETY: the call changes only the class of the calling thread.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    {
+        let class = match std::env::var("LAB_CLIENT_QOS").ok().filter(|_| client).as_deref() {
+            Some("utility") => libc::qos_class_t::QOS_CLASS_UTILITY,
+            Some("background") => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+            Some(other) => panic!("LAB_CLIENT_QOS={other}: utility or background"),
+            None => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+        };
+        // SAFETY: the call changes only the class of the calling thread.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(class, 0);
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some(priority) = env_number("LAB_CLIENT_PRIORITY") {
@@ -426,6 +441,84 @@ fn cpu_time(clock: libc::clockid_t) -> Duration {
     // SAFETY: the call writes one timespec.
     unsafe { libc::clock_gettime(clock, &mut time) };
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// What the kernel counted for the calling thread (macOS). The counts do not change with the clock frequency of the core,
+/// so a case at a fixed rate repeats with them, which its CPU time does not.
+#[derive(Clone, Copy, Default)]
+struct ThreadCounts {
+    instructions: u64,
+    cycles: u64,
+    /// The estimate of the kernel, in nJ.
+    energy: u64,
+    /// The CPU time on the performance cores, in the ticks of the kernel.
+    fast_ticks: u64,
+    /// The CPU time on all cores, and its part in the kernel: the system calls.
+    ticks: u64,
+    kernel_ticks: u64,
+}
+
+impl ThreadCounts {
+    /// `None` on a system that is not macOS, and when the kernel does not know the request.
+    ///
+    /// The request is `PROC_PIDTHREADCOUNTS` of XNU (`bsd/sys/proc_info_private.h`): one record for each core type, the
+    /// performance cores first (`hw.perflevel0`). It is not in the SDK, so it is only here, in the lab, and not in the
+    /// client.
+    #[cfg(target_os = "macos")]
+    fn now() -> Option<Self> {
+        const PROC_PIDTHREADCOUNTS: libc::c_int = 34;
+        const CORE_TYPES: usize = 4;
+        /// `proc_threadcounts_data`.
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Data {
+            instructions: u64,
+            cycles: u64,
+            user_ticks: u64,
+            system_ticks: u64,
+            energy: u64,
+        }
+        /// `proc_threadcounts`, with room for more core types than a Mac has.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counts {
+            len: u16,
+            reserved: [u16; 3],
+            data: [Data; CORE_TYPES],
+        }
+        let mut counts = Counts::default();
+        let mut thread = 0u64;
+        // SAFETY: the first call writes one `u64`. The second one writes at most the size that it gets, which is the
+        // size of `counts`.
+        let written = unsafe {
+            libc::pthread_threadid_np(libc::pthread_self(), &mut thread);
+            libc::proc_pidinfo(
+                libc::getpid(),
+                PROC_PIDTHREADCOUNTS,
+                thread,
+                (&raw mut counts).cast(),
+                size_of::<Counts>() as libc::c_int,
+            )
+        };
+        if written < 8 || counts.len == 0 {
+            return None;
+        }
+        let used = &counts.data[..usize::from(counts.len).min(CORE_TYPES)];
+        let ticks = |data: &Data| data.user_ticks + data.system_ticks;
+        Some(Self {
+            instructions: used.iter().map(|data| data.instructions).sum(),
+            cycles: used.iter().map(|data| data.cycles).sum(),
+            energy: used.iter().map(|data| data.energy).sum(),
+            fast_ticks: ticks(&used[0]),
+            ticks: used.iter().map(ticks).sum(),
+            kernel_ticks: used.iter().map(|data| data.system_ticks).sum(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn now() -> Option<Self> {
+        None
+    }
 }
 
 /// What `/proc` tells about the threads with one name (Linux and Android).
@@ -468,6 +561,9 @@ fn thread_times() -> BTreeMap<String, ThreadTimes> {
 struct Snapshot {
     at: Instant,
     client_cpu: Duration,
+    client_counts: Option<ThreadCounts>,
+    /// How many times the client thread looked for events of the kernel: each sleep, and some looks without a sleep.
+    client_parks: u64,
     process_cpu: Duration,
     threads: BTreeMap<String, ThreadTimes>,
     quic: quinn::ConnectionStats,
@@ -574,10 +670,13 @@ impl Setup {
 
     fn snapshot(&self) -> Snapshot {
         // The worker thread reads its own clock.
-        let client_cpu = self.client.spawn(async { cpu_time(libc::CLOCK_THREAD_CPUTIME_ID) });
+        let read = async { (cpu_time(libc::CLOCK_THREAD_CPUTIME_ID), ThreadCounts::now()) };
+        let (client_cpu, client_counts) = self.client.block_on(self.client.spawn(read)).unwrap();
         Snapshot {
             at: Instant::now(),
-            client_cpu: self.client.block_on(client_cpu).unwrap(),
+            client_cpu,
+            client_counts,
+            client_parks: self.client.metrics().worker_park_count(0),
             process_cpu: cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID),
             threads: thread_times(),
             quic: self.conn.quic_stats().unwrap(),
@@ -654,6 +753,21 @@ impl Setup {
             ("ping_max_us", ping_us(1.0)),
             ("lost_pings", count.lost_pings as f64),
         ];
+        metrics.push(("client_parks_per_s", (after.client_parks - before.client_parks) as f64 / elapsed));
+        if let Some((after, before)) = after.client_counts.zip(before.client_counts) {
+            let bytes = data_bytes as f64;
+            let per_byte = |count: u64| if data_bytes > 0 { count as f64 / bytes } else { 0.0 };
+            let ticks = after.ticks - before.ticks;
+            metrics.push(("client_instr_per_byte", per_byte(after.instructions - before.instructions)));
+            metrics.push(("client_cycles_per_byte", per_byte(after.cycles - before.cycles)));
+            metrics.push(("client_nj_per_byte", per_byte(after.energy - before.energy)));
+            metrics.push(("client_minstr_per_s", (after.instructions - before.instructions) as f64 / (elapsed * 1e6)));
+            metrics.push(("client_mw", (after.energy - before.energy) as f64 / (elapsed * 1e6)));
+            let part = |of_ticks: u64| if ticks > 0 { of_ticks as f64 * 100.0 / ticks as f64 } else { 0.0 };
+            metrics.push(("client_fast_core_pct", part(after.fast_ticks - before.fast_ticks)));
+            // Not `client_kernel_pct` of Linux, which is a part of the time of the run.
+            metrics.push(("client_in_kernel_pct", part(after.kernel_ticks - before.kernel_ticks)));
+        }
         if let Some(writer_cpu) = thread_cpu("ombra-tun-tx") {
             metrics.push(("tun_writer_cpu_pct", writer_cpu / elapsed * 100.0));
             metrics.push(("tun_writer_ms_per_gb", if gb > 0.0 { writer_cpu * 1000.0 / gb } else { 0.0 }));

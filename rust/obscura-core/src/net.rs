@@ -95,7 +95,72 @@ impl NetworkInterface {
     }
 }
 
-fn new_socket(network_interface: Option<&NetworkInterface>, ty: Type, protocol: Option<Protocol>) -> io::Result<Socket> {
+/// An address that no host has (TEST-NET-1 of RFC 5737), with the discard port. Only for a question to the routing table:
+/// no packet goes to it.
+#[cfg(target_os = "macos")]
+const ANY_INTERNET_HOST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
+
+/// The source address that macOS gives a packet that leaves through the interface with this index to `destination`
+/// (Ombra patch P74). A UDP socket is connected for a moment, which sends nothing, and the kernel tells the address that
+/// it selected. `None`: the interface has no route to the destination, or no address.
+#[cfg(target_os = "macos")]
+fn source_address(interface: std::num::NonZeroU32, destination: SocketAddrV4) -> Option<Ipv4Addr> {
+    let probe = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    probe.bind_device_by_index_v4(Some(interface)).ok()?;
+    probe.connect(&destination.into()).ok()?;
+    let address = *probe.local_addr().ok()?.as_socket_ipv4()?.ip();
+    (!address.is_unspecified()).then_some(address)
+}
+
+/// The address that a socket with the address `local` must move to, when macOS selects `of_now` (Ombra patch P74).
+/// `None`: the socket is good. A socket with 0.0.0.0 gets the address of each packet from the kernel. Without an address
+/// of now there is no network, and a new socket does not help.
+#[cfg(all(target_os = "macos", not(feature = "connected-udp")))]
+fn address_to_move_to(local: Ipv4Addr, of_now: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    of_now.filter(|of_now| !local.is_unspecified() && *of_now != local)
+}
+
+/// The local address of a UDP socket on `network_interface` (Ombra patch P74). On Ombra Mac it is the address of the
+/// interface, and on each other system it is 0.0.0.0, as before.
+///
+/// For each packet of a UDP socket with the address 0.0.0.0 and no peer, macOS does the work for the source address
+/// again (`udp_output` of XNU, the part that calls `in_pcbladdr`). With a fixed address it does not. Measured on an M5
+/// with 28 network interfaces (`docs/research/lab-2027-01.md`): one send of 1350 bytes on Wi-Fi needs about 6.3 us of CPU
+/// in place of 8.7 us, and the client thread needs 17 to 45 % fewer instructions for each byte. Which step of the kernel
+/// has which part of this cost is not measured.
+///
+/// A connected socket (P62) is cheaper still. But a socket with a fixed address and no peer does not have the two
+/// faults that only a peer gives: the interface queue does not stop its flow, and it gets no error of an ICMP answer.
+///
+/// One thing is the same as with a peer: when the address goes away, each send fails until the address comes back or
+/// the socket is new. Two things give a new socket. The Mac daemon gives the core a new network for each new address
+/// (its `network_handle` changes). And the tunnel looks one time each second if macOS still selects the address of its
+/// socket (`RelayEndpoint::socket_for_the_address_of_now`), so a change that the daemon does not tell stops the tunnel
+/// for 1 s at most.
+#[cfg(not(target_os = "macos"))]
+fn udp_bind_address(_network_interface: Option<&NetworkInterface>) -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
+}
+
+#[cfg(target_os = "macos")]
+fn udp_bind_address(network_interface: Option<&NetworkInterface>) -> Ipv4Addr {
+    // The labs compare both ways with one program: `LAB_BIND=0` gives 0.0.0.0, and `LAB_BIND=127.0.0.1` that address.
+    #[cfg(test)]
+    if let Ok(lab) = std::env::var("LAB_BIND") {
+        return if lab == "0" {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            lab.parse().expect("LAB_BIND is 0 or an IPv4 address")
+        };
+    }
+    network_interface
+        .filter(|_| crate::MAC_CLIENT)
+        .and_then(|network_interface| source_address(network_interface.index.into(), ANY_INTERNET_HOST))
+        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+}
+
+/// `address`: the local address, or 0.0.0.0 for the address that the system selects for each packet.
+fn new_socket(network_interface: Option<&NetworkInterface>, ty: Type, protocol: Option<Protocol>, address: Ipv4Addr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV4, ty, protocol)?;
     #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
     if let Some(network_interface) = network_interface {
@@ -118,6 +183,10 @@ fn new_socket(network_interface: Option<&NetworkInterface>, ty: Type, protocol: 
     {
         bind_to_android_network(&socket, network_interface.network_handle)?;
     }
+    // Ombra patch P74. An address that went away between the question and this bind: 0.0.0.0, as before.
+    if !address.is_unspecified() && socket.bind(&SocketAddrV4::new(address, 0).into()).is_ok() {
+        return Ok(socket);
+    }
     socket.bind(&bind_addr)?;
     Ok(socket)
 }
@@ -139,21 +208,31 @@ fn bind_to_android_network(socket: &Socket, network_handle: u64) -> io::Result<(
 }
 
 pub fn new_udp(network_interface: Option<&NetworkInterface>) -> io::Result<std::net::UdpSocket> {
-    let socket = new_socket(network_interface, Type::DGRAM, Some(Protocol::UDP))?;
+    new_udp_at(network_interface, udp_bind_address(network_interface))
+}
+
+/// A UDP socket with the local address `address` (see `new_socket`).
+pub(crate) fn new_udp_at(network_interface: Option<&NetworkInterface>, address: Ipv4Addr) -> io::Result<std::net::UdpSocket> {
+    let socket = new_socket(network_interface, Type::DGRAM, Some(Protocol::UDP), address)?;
     // A failure shows in the effective sizes, which are logged.
     let _ = socket.set_recv_buffer_size(UDP_RECV_BUFFER_SIZE);
     let _ = socket.set_send_buffer_size(UDP_SEND_BUFFER_SIZE);
+    // Not the address itself: it is the address of the user in the local network.
+    let fixed_address = socket
+        .local_addr()
+        .is_ok_and(|local| local.as_socket_ipv4().is_some_and(|local| !local.ip().is_unspecified()));
     tracing::info!(
         message_id = "Bf6pWz2R",
         recv_buffer_size = ?socket.recv_buffer_size(),
         send_buffer_size = ?socket.send_buffer_size(),
+        fixed_address,
         "UDP socket buffers"
     );
     Ok(socket.into())
 }
 
 pub fn new_nonblocking_tcp(network_interface: Option<&NetworkInterface>) -> io::Result<tokio::net::TcpSocket> {
-    let socket = new_socket(network_interface, Type::STREAM, Some(Protocol::TCP))?;
+    let socket = new_socket(network_interface, Type::STREAM, Some(Protocol::TCP), Ipv4Addr::UNSPECIFIED)?;
     socket.set_nonblocking(true)?;
     Ok(tokio::net::TcpSocket::from_std_stream(socket.into()))
 }
@@ -250,6 +329,11 @@ impl RelayEndpoint {
 
     /// Nothing: only Android changes the send buffer (P68).
     pub fn set_send_buffer(&self, _request: usize) {}
+
+    /// Nothing: for a socket with a peer, only the daemon tells a new address (PF-27 of Ombra Mac).
+    pub fn socket_for_the_address_of_now(&self) -> Option<std::net::UdpSocket> {
+        None
+    }
 }
 
 /// Without a peer the socket works too, only with more CPU.
@@ -289,6 +373,25 @@ impl RelayEndpoint {
     /// Nothing: the socket has no peer.
     pub fn connect_socket(&self, _relay: SocketAddr) -> Option<AbortOnDrop> {
         None
+    }
+
+    /// A new socket on the same interface, when the socket that the endpoint uses has a fixed address that macOS does
+    /// not select any more (Ombra patch P74): the sends of the old socket fail then. `None`: the socket is good.
+    #[cfg(target_os = "macos")]
+    pub fn socket_for_the_address_of_now(&self) -> Option<std::net::UdpSocket> {
+        let (local, index) = {
+            let socket = self.socket.lock().unwrap();
+            let local = *socket2::SockRef::from(&*socket).local_addr().ok()?.as_socket_ipv4()?.ip();
+            // Without a fixed address there is nothing to ask the kernel.
+            if local.is_unspecified() {
+                return None;
+            }
+            (local, socket2::SockRef::from(&*socket).device_index_v4().ok()??)
+        };
+        let address = address_to_move_to(local, source_address(index, ANY_INTERNET_HOST))?;
+        // On macOS a socket needs only the index of its interface.
+        let interface = NetworkInterface { name: String::new(), index: u32::from(index).try_into().ok()?, network_handle: 0, mtu_hint: None };
+        new_udp_at(Some(&interface), address).ok()
     }
 }
 
@@ -332,6 +435,62 @@ mod tests {
         let tuned = Socket::from(new_udp(None).unwrap());
         assert!(tuned.recv_buffer_size().unwrap() > default.recv_buffer_size().unwrap());
         assert!(tuned.send_buffer_size().unwrap() > default.send_buffer_size().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn loopback_interface() -> NetworkInterface {
+        // SAFETY: the name is a C string.
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        NetworkInterface { name: "lo0".into(), index: index.try_into().unwrap(), network_handle: 0, mtu_hint: None }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_source_address_is_the_one_that_the_kernel_selects_on_the_interface() {
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        assert_eq!(source_address(loopback_interface().index.into(), local), Some(Ipv4Addr::LOCALHOST));
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "connected-udp")))]
+    #[test]
+    fn a_socket_moves_only_from_a_fixed_address_that_is_not_the_one_of_now() {
+        let (old, new) = (Ipv4Addr::new(198, 51, 100, 7), Ipv4Addr::new(198, 51, 100, 8));
+        assert_eq!(address_to_move_to(old, Some(new)), Some(new));
+        assert_eq!(address_to_move_to(old, Some(old)), None);
+        // No network now: the address can come back, and a new socket would have none.
+        assert_eq!(address_to_move_to(old, None), None);
+        assert_eq!(address_to_move_to(Ipv4Addr::UNSPECIFIED, Some(new)), None);
+    }
+
+    /// The loopback interface has no route to the internet, so macOS selects no address there.
+    #[cfg(all(target_os = "macos", not(feature = "connected-udp")))]
+    #[tokio::test]
+    async fn an_endpoint_whose_socket_is_good_gets_no_new_socket() {
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let endpoint = new_quic(new_udp_at(Some(&loopback_interface()), address).unwrap(), None, false).unwrap();
+            assert!(endpoint.socket_for_the_address_of_now().is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_udp_socket_takes_a_fixed_address_and_falls_back_to_none() {
+        let fixed = new_udp_at(Some(&loopback_interface()), Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(fixed.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+        // An address that this Mac does not have, as one that went away after the question.
+        let gone = new_udp_at(Some(&loopback_interface()), Ipv4Addr::new(192, 0, 2, 7)).unwrap();
+        assert!(gone.local_addr().unwrap().ip().is_unspecified());
+        assert_ne!(gone.local_addr().unwrap().port(), 0);
+    }
+
+    /// The loopback interface has no route to the internet.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_interface_without_a_route_has_no_source_address_and_its_socket_has_no_fixed_address() {
+        assert_eq!(source_address(loopback_interface().index.into(), ANY_INTERNET_HOST), None);
+        let socket = new_udp(Some(&loopback_interface())).unwrap();
+        assert!(socket.local_addr().unwrap().ip().is_unspecified());
+        assert_ne!(socket.local_addr().unwrap().port(), 0);
     }
 
     #[test]

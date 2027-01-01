@@ -37,6 +37,11 @@ The link lab (`lab::lab_*`, an emulated link) runs only on the loopback interfac
    all traffic of the machine (MS-2).
 7. Write numbers as estimates. Raw output stays in `build/`, which is not in git. No address, network name or key
    goes into the repo.
+8. On a Mac, at a fixed rate, the test number is the instructions for each byte (`client_instr_per_byte`), not the CPU
+   time. The CPU time changes with the core type and its clock frequency, and a change that makes the work lighter can
+   move the thread to the efficiency cores: its CPU time then goes up while its energy goes down (section 7).
+9. When a change has an option in the lab, compare the two values of the option with one build
+   (`scripts/lab.zsh env`). Then no second build and no other commit is in the result.
 
 ## 3. The LAN lab
 
@@ -222,3 +227,61 @@ Ethernet, the LAN with Wi-Fi, a test relay on a VPS, the real relay.
   of the lab have a constant rate, and a fault of the limit of the window by delay did not show on them (P64).
 - When the behaviour of the exit changes, change the number in the labels of `SeededKeys` (`exit.rs`): an old far end
   then refuses the client, and the error names the cause.
+
+## 7. The counters of the kernel (macOS, 2027-01-01)
+
+On macOS the CPU lab reads what the kernel counted for the client thread, with the request `PROC_PIDTHREADCOUNTS` of
+`proc_pidinfo`. The request is in XNU (`bsd/sys/proc_info_private.h`) and not in the SDK, so it is only in the lab and in
+`scripts/threads.c`, never in the client. It needs no root for a thread of the same user.
+
+| Number | What it is |
+|---|---|
+| `client_instr_per_byte`, `client_cycles_per_byte` | Instructions and cycles of the client thread for each byte of data. The instructions do not change with the core or its clock frequency |
+| `client_nj_per_byte`, `client_mw` | The energy that the kernel estimates for the thread, for each byte and as mean power. An estimate of a model, not of a meter |
+| `client_minstr_per_s` | Million instructions each second: for a case without data, such as `idle` |
+| `client_fast_core_pct` | The part of the CPU time of the thread on the performance cores |
+| `client_in_kernel_pct` | The part of the CPU time of the thread in system calls |
+| `client_parks_per_s` | How many times the worker of tokio looked for events of the kernel: each sleep, and some looks without a sleep (all systems) |
+
+MS-8 [V] The noise of these numbers: the same code on both sides (`LAB_REPEATS=1 scripts/lab.zsh ab HEAD 5
+lab::bench::bench_padding`, the loopback interface, 2027-01-01). How far the medians of the two sides were apart:
+
+| Number | Upload max, download max | Upload 10, download 25 Mbit/s | Download 100 Mbit/s |
+|---|---|---|---|
+| Client CPU for each GB | 0.2 %, 0.0 % | 1.4 %, 3.2 % | 10.9 % |
+| Instructions for each byte | 0.1 %, 0.2 % | 0.1 %, 0.5 % | 2.6 % |
+| Energy for each byte | 0.2 %, 0.1 % | 5.5 %, 7.0 % | 20.6 % |
+
+In one command with three runs, the CPU time for each GB of an upload at 10 Mbit/s was 14.7 s and then 36.1 s. So a
+change below about 20 % did not show in the CPU time at a low rate, and a change of 1 % shows in the instructions.
+
+MS-9 [V] The CPU time can go the wrong way. With the fixed address of the socket (P74), `upload max` on Wi-Fi needed
+45 % fewer instructions and 70 % less energy, and 16 % more CPU time: macOS had moved the thread from the performance
+cores (88 % of its time) to the efficiency cores (4 %) (`lab-2027-01.md`, L01-2).
+
+Options for these questions:
+
+- `LAB_BIND=0` gives the client socket the address 0.0.0.0, as before P74, and `LAB_BIND=<IPv4 address>` that address.
+  The labs on the loopback interface have no interface, so their socket has 0.0.0.0 also with P74: use
+  `LAB_IFACE=lo0 LAB_BIND=127.0.0.1` there for the socket of Ombra Mac. With `-r` the socket has the address of the
+  interface without an option.
+- `LAB_CLIENT_QOS=utility` gives the client thread the class that the efficiency cores take first.
+- `LAB_CAP_TRACE=1` prints one line for each period of the limit of the window by delay (`bbr/delay_cap.rs`).
+
+`scripts/lab.zsh env <rounds> "<options A>" "<options B>" <filter>` runs one build with the two lists of options in
+turn, and compares them. An empty list is the build as it is.
+
+For the threads of another process, such as the daemon of Ombra Mac:
+
+```zsh
+cc -O2 -o build/threads scripts/threads.c
+sudo build/threads $(pgrep -x app.ombra.mac.daemon) 30        # a process of root needs root; it only reads
+```
+
+It gives, for each thread, the priority, the CPU time on each core type, the instructions and the mean power in that
+time. Only the owner runs it with `sudo`.
+
+`scripts/udpcost.c` measures the CPU time of one UDP send for each kind of socket (the address 0.0.0.0, a fixed
+address, connected), on an interface that you name. Its header has the command. It showed the cost that P74 removes,
+before any change of the core.
+

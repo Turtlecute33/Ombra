@@ -847,6 +847,10 @@ impl QuicWgConn {
         };
         if let WgSender::Quic { conn, .. } = &self.wg_sender {
             conn.adapt_send_buffer();
+            if conn.follow_source_address() {
+                tracing::info!(message_id = "Hn4dQs7V", "the QUIC socket moved to the source address of now");
+                self.send_wake_probe(true);
+            }
         }
         self.log_datapath_stats(tick_stats);
         next_tick
@@ -2905,6 +2909,29 @@ mod tests {
         conn.rebind(&loopback()).await.unwrap();
         assert_ne!(local_addr(&conn), before);
         let packets: Vec<Vec<u8>> = (0..10).map(|seq| echo_request(seq, usize::from(TUNNEL_MTU))).collect();
+        assert_eq!(round_trip(&conn, &packets).await, (0..10).collect());
+        assert!(stays_alive(&conn).await);
+    }
+
+    /// Ombra patch P74: a tunnel works from a socket with a fixed local address, as Ombra Mac has it, and it moves to a
+    /// new socket. The loopback interface has no route to the internet, so its socket of a move has no fixed address.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_tunnel_works_from_a_socket_with_a_fixed_address_and_moves_to_a_new_one() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: false };
+        let socket = crate::net::new_udp_at(Some(&loopback()), std::net::Ipv4Addr::LOCALHOST).unwrap();
+        let endpoint = new_quic(socket, None, false).unwrap();
+        let handshaking = QuicWgConnHandshaking::start_quic("test".into(), &endpoint, relay.addr, relay.cert.clone(), DEFAULT_RELAY_SNI, tuning)
+            .await
+            .unwrap();
+        let conn = connect_over(&relay, handshaking).await;
+        let before = local_addr(&conn);
+        assert!(before.ip().is_loopback());
+        let packets: Vec<Vec<u8>> = (0..10).map(|seq| echo_request(seq, usize::from(TUNNEL_MTU))).collect();
+        assert_eq!(round_trip(&conn, &packets).await, (0..10).collect());
+        conn.rebind(&loopback()).await.unwrap();
+        assert_ne!(local_addr(&conn), before);
         assert_eq!(round_trip(&conn, &packets).await, (0..10).collect());
         assert!(stays_alive(&conn).await);
     }

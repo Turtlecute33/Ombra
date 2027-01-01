@@ -24,10 +24,16 @@ Filters: `lab::bench::bench_padding` (the CPU time for each GB and the delay of 
 
 - Compare two sides in turn in one run, with 5 or more rounds. Only a change with the word "clear" counts. Decide
   before the run which number is the test. Do not compare with a number of another day.
+- On a Mac, at a fixed rate, the test number is `client_instr_per_byte`, not the CPU time: the CPU time changes with the
+  core type, and it can go up while the energy goes down (`measure.md`, section 7).
+- A change with an option in the lab: `scripts/lab.zsh env 5 "<options A>" "<options B>" <filter>` runs one build with
+  the two sets of options in turn.
 - `LAB_FEATURES` is the cargo features of the working tree and `LAB_BASE_FEATURES` those of the git ref. So
   `LAB_FEATURES=connected-udp scripts/lab.zsh ab -r HEAD 5 lab::bench::bench_padding` compares the connected QUIC
   socket with the same code without it. On a Mac the labs have the behaviour of Ombra Mac: the feature `phone` gives
-  that of the Android app.
+  that of the Android app. One difference: the labs on the loopback interface have no interface, so their socket has the
+  address 0.0.0.0 (as before P74). `LAB_IFACE=lo0 LAB_BIND=127.0.0.1` gives it the fixed address of Ombra Mac. With `-r`
+  it has that address without an option.
 - The labs have no utun, no `pf`, no TUN of the VPN service and no real relay. A lab result does not close an owner
   test of the app.
 - For a change of the congestion control of Ombra Mac (`bbr/delay_cap.rs`), run the link scenarios with `LAB_UTUN=1`,
