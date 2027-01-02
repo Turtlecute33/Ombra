@@ -876,6 +876,12 @@ impl QuicWgConn {
             };
             if let Ok(pending_until) = poll {
                 wg_state.next_liveness_poll = pending_until;
+                // The other case of P75: an exchange of an app that ends with a packet from the exit, and a probe whose
+                // answer came while the app still sent. The poll comes each second at least.
+                if wg_state.liveness_checker.keepalive_is_due() {
+                    wg_state.encapsulate(&[], None, &mut wg_messages);
+                    wg_state.liveness_checker.paid_keepalive();
+                }
             }
             poll
         };
@@ -950,6 +956,19 @@ impl QuicWgConn {
             }
             if batch_rx_bytes > 0 || got_handshake {
                 liveness_checker.received_traffic();
+            }
+            if batch_rx_bytes > 0 {
+                liveness_checker.received_data();
+            }
+            // Ombra patch P75, Android only. The answer of a probe is a data packet from the exit, and WireGuard
+            // must answer such a packet within 10 s, with a keepalive when nothing else goes out. So each probe of a
+            // tunnel without traffic, and the last probe of each exchange of an app, made the radio of the phone work
+            // a second time, 10 s later. The keepalive goes now: the radio is on, and quinn puts its ACK of the answer
+            // into the same packet, in place of a packet of its own. When this one is lost, WireGuard does not send it
+            // again, as before.
+            if !crate::MAC_CLIENT && got_pong && out_batch.is_empty() && liveness_checker.is_quiet() {
+                wg_state.encapsulate(&[], None, &mut timer_messages);
+                wg_state.liveness_checker.paid_keepalive();
             }
         }
         if !timer_messages.is_empty() {
@@ -2391,6 +2410,44 @@ mod tests {
             1,
             "the keepalive did not go out"
         );
+    }
+
+    /// Ombra patch P75: on the phone, the answer of a probe of a tunnel without traffic gets its WireGuard keepalive at
+    /// once. WireGuard alone sends it 10 s later, which is one more use of the radio for each probe.
+    #[tokio::test]
+    async fn the_answer_of_a_probe_of_a_quiet_tunnel_gets_its_keepalive_at_once() {
+        let relay = TestRelay::spawn();
+        let tuning = QuicTuning { frame_padding: true, mtu: MtuPolicy::Floor, ack_frequency: true };
+        let conn = Arc::new(connect(&relay, relay.addr, tuning).await);
+        let receiver = conn.clone();
+        let tunnel = tokio::spawn(async move { receiver.forward_to(|batch| batch.clear()).await });
+        sleep(Duration::from_millis(300)).await;
+        let sent = || conn.wg_state.lock().unwrap().wg.stats().1;
+        let probe = usize::from(LIVENESS_MTU) + WG_DATA_MESSAGE_OVERHEAD;
+        let keepalive = if crate::MAC_CLIENT { 0 } else { WG_DATA_MESSAGE_OVERHEAD };
+
+        let before = sent();
+        conn.send_wake_probe(true);
+        crate::test_relay::wait_until("the probe has its answer", || !conn.wg_state.lock().unwrap().liveness_checker.is_waking()).await;
+        assert_eq!(sent() - before, probe + keepalive);
+
+        // With user traffic since the probe, the packets of the apps are the answer for WireGuard: no keepalive.
+        let before = sent();
+        let request = echo_request(7, 100);
+        let user_packet = request.len() + WG_DATA_MESSAGE_OVERHEAD;
+        {
+            let mut wg_state = conn.wg_state.lock().unwrap();
+            let mut wg_messages = WgMessages::new();
+            let probe = wg_state.liveness_checker.wake();
+            wg_state.encapsulate(&probe, None, &mut wg_messages);
+            // After the probe, so that the checker takes it as traffic since the probe.
+            drop(wg_state);
+            conn.send(once(request.as_slice()));
+            conn.wg_sender.send_wg_messages(wg_messages, None);
+        }
+        crate::test_relay::wait_until("the probe has its answer", || !conn.wg_state.lock().unwrap().liveness_checker.is_waking()).await;
+        assert_eq!(sent() - before, probe + user_packet);
+        tunnel.abort();
     }
 
     /// Ombra patch P55: a sleep longer than the life of the WireGuard session, and Wi-Fi that comes back some hundred

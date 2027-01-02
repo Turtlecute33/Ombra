@@ -783,6 +783,139 @@ impl Setup {
     }
 }
 
+/// The uses of the radio of a phone: the starts of traffic on the client socket after [`RADIO_GAP`] or more without a
+/// packet. On mobile data each one keeps the radio on for some seconds after its last packet.
+#[derive(Default)]
+struct Radio {
+    packets: u64,
+    last_packet: Option<Instant>,
+    uses: u64,
+}
+
+const RADIO_GAP: Duration = Duration::from_secs(3);
+
+impl Radio {
+    fn see(&mut self, stats: &quinn::ConnectionStats) {
+        let packets = stats.udp_tx.datagrams + stats.udp_rx.datagrams;
+        if packets == self.packets {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_packet.is_none_or(|last| now - last >= RADIO_GAP) {
+            self.uses += 1;
+        }
+        (self.packets, self.last_packet) = (packets, Some(now));
+    }
+}
+
+impl Setup {
+    /// Takes the packets from the client for `time` and drops them. `radio` sees the counters of the socket each 100 ms.
+    fn quiet(&mut self, time: Duration, radio: &mut Radio) {
+        let end = Instant::now() + time;
+        loop {
+            radio.see(&self.conn.quic_stats().unwrap());
+            let wait = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(100));
+            if wait.is_zero() {
+                return;
+            }
+            self.tun.receive(wait, |_| {});
+        }
+    }
+
+    /// Sparse traffic, as a phone with the screen off has it: `exchanges` times a small request with a reply and, 40 ms
+    /// after the reply, a packet without a reply, as the last ACK of a TCP exchange. Then no packet for `gap`. The
+    /// numbers are the packets and the bytes of the client socket for each exchange (the packets of the exchange
+    /// itself, the ACK packets of QUIC, the liveness probes with their answers and the keepalives of WireGuard), and the
+    /// uses of the radio ([`Radio`]). `gap` must be longer than the 10 s after which WireGuard sends a keepalive, or
+    /// the next exchange hides it. After the last exchange the tunnel is quiet for `quiet`: the numbers of that time are
+    /// those of a tunnel without traffic (the probe of each 55 s, the timers).
+    ///
+    /// A limit: the exit of the lab answers, and never sends a packet by its own timers. A real WireGuard exit sends a
+    /// keepalive 10 s after a data packet that it did not answer.
+    fn measure_sparse(&mut self, exchanges: u64, gap: Duration, quiet: Duration) -> Metrics {
+        let mut request = echo(FLOW_ID, 0, 64);
+        let mut last = marked_echo(FLOW_ID, 0, 64, SILENT_MARKER);
+        // The probes and the keepalive of the connect are over after this time.
+        self.quiet(gap, &mut Radio::default());
+        let before = self.snapshot();
+        let mut radio = Radio { packets: before.quic.udp_tx.datagrams + before.quic.udp_rx.datagrams, ..Radio::default() };
+        let mut replies = 0u64;
+        for exchange in 0..exchanges {
+            let seq = (exchange * 2 + 1) as u16;
+            set_seq(&mut request, seq);
+            self.tun.send(&request);
+            let limit = Instant::now() + Duration::from_secs(1);
+            let mut answered = false;
+            while !answered && Instant::now() < limit {
+                let wait = limit.saturating_duration_since(Instant::now());
+                self.tun.receive(wait, |packet| answered |= reply_id_seq(packet) == Some((FLOW_ID, seq)));
+            }
+            if answered {
+                replies += 1;
+                self.quiet(Duration::from_millis(40), &mut radio);
+                set_seq(&mut last, seq.wrapping_add(1));
+                self.tun.send(&last);
+            }
+            self.quiet(gap, &mut radio);
+        }
+        let after = self.snapshot();
+        let mut quiet_radio = Radio { packets: radio.packets, last_packet: radio.last_packet, uses: 0 };
+        self.quiet(quiet, &mut quiet_radio);
+        let end = self.snapshot();
+
+        let per_exchange = |count: u64| count as f64 / exchanges as f64;
+        let (tx, rx) = (after.quic.udp_tx, after.quic.udp_rx);
+        let (tx_before, rx_before) = (before.quic.udp_tx, before.quic.udp_rx);
+        let quiet_mins = (end.at - after.at).as_secs_f64() / 60.0;
+        let per_quiet_min = |count: u64| if quiet_mins > 0.0 { count as f64 / quiet_mins } else { 0.0 };
+        let mut metrics: Metrics = vec![
+            ("tunnel_ended", f64::from(u8::from(self.ended.load(Ordering::Relaxed) || replies < exchanges))),
+            ("replies", replies as f64),
+            ("radio_uses_per_exchange", per_exchange(radio.uses)),
+            ("udp_tx_per_exchange", per_exchange(tx.datagrams - tx_before.datagrams)),
+            ("udp_rx_per_exchange", per_exchange(rx.datagrams - rx_before.datagrams)),
+            ("up_bytes_per_exchange", per_exchange(tx.bytes - tx_before.bytes)),
+            ("down_bytes_per_exchange", per_exchange(rx.bytes - rx_before.bytes)),
+            (
+                "client_cpu_us_per_exchange",
+                per_exchange(u64::try_from((after.client_cpu - before.client_cpu).as_micros()).unwrap()),
+            ),
+            ("quiet_radio_uses_per_min", per_quiet_min(quiet_radio.uses)),
+            ("quiet_udp_tx_per_min", per_quiet_min(end.quic.udp_tx.datagrams - tx.datagrams)),
+            ("quiet_udp_rx_per_min", per_quiet_min(end.quic.udp_rx.datagrams - rx.datagrams)),
+            ("quiet_client_parks_per_s", per_quiet_min(end.client_parks - after.client_parks) / 60.0),
+        ];
+        if let Some((after_counts, before_counts)) = after.client_counts.zip(before.client_counts) {
+            metrics.push(("client_kinstr_per_exchange", per_exchange(after_counts.instructions - before_counts.instructions) / 1e3));
+        }
+        if let Some((end_counts, after_counts)) = end.client_counts.zip(after.client_counts) {
+            metrics.push(("quiet_client_minstr_per_min", per_quiet_min(end_counts.instructions - after_counts.instructions) / 1e6));
+        }
+        metrics
+    }
+}
+
+/// `LAB_EXCHANGES` (default 6) exchanges, `LAB_GAP_MS` (default 15000) apart, then `LAB_QUIET_SECS` (default 0) without
+/// traffic. A new tunnel for each run.
+fn sparse(name: &str, padding: bool) {
+    let exchanges = env_number("LAB_EXCHANGES").unwrap_or(6);
+    let gap = Duration::from_millis(env_number("LAB_GAP_MS").unwrap_or(15_000));
+    let quiet = Duration::from_secs(env_number("LAB_QUIET_SECS").unwrap_or(0));
+    place_thread(false);
+    if let Ok(filter) = std::env::var("LAB_LOG") {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    }
+    let mut runs = Vec::new();
+    for run in 0..repeats(3) {
+        let mut setup = Setup::new(padding);
+        let metrics = setup.measure_sparse(exchanges, gap, quiet);
+        print_metrics(name, "sparse", run, &metrics);
+        runs.push(metrics);
+    }
+    println!("\n{name}: median [min .. max] of the runs of {exchanges} exchanges, {gap:?} apart");
+    print_summary("sparse", &runs.iter().collect::<Vec<_>>());
+}
+
 fn cases() -> Vec<(&'static str, Load)> {
     let burst = env_number("LAB_BURST").unwrap_or(1);
     let load = |direction, max, paced_mbit| Load { direction, max, paced_mbit, burst, ping_gap: Duration::from_millis(20) };
@@ -841,4 +974,11 @@ fn bench_padding() {
 #[ignore = "CPU lab, about 3 min"]
 fn bench_no_padding() {
     bench("bench no padding", false);
+}
+
+/// The packets of small exchanges with pauses between them, in the daily mode.
+#[test]
+#[ignore = "CPU lab, about 5 min"]
+fn sparse_padding() {
+    sparse("sparse padding", true);
 }

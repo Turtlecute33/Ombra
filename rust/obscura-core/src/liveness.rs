@@ -19,6 +19,10 @@ const_assert_ne!(
         .saturating_sub(Duration::from_millis(4999))
         .as_millis()
 );
+/// Ombra patch P75, Android only: when the last packet of the tunnel is a data packet from the exit, WireGuard owes the
+/// exit a keepalive, and sends it 10 s later (neptun `timers.rs`, `KEEPALIVE_TIMEOUT`): a second use of the radio for
+/// the same exchange. The keepalive goes this long after that data packet, when nothing went out since.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(1);
 const MIN_PROBE_LOST_PERIOD: Duration = Duration::from_secs(1);
 const MAX_PROBE_LOST_PERIOD: Duration = Duration::from_secs(30);
 /// The check after a wake or a move, until a probe is answered (Ombra patch P55, on Android P67): a probe each 250 ms,
@@ -66,6 +70,15 @@ pub struct LivenessChecker {
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     sent_user_traffic_since_last_ping: bool,
+    /// The last probe went out in one call with user packets (Ombra patch P75).
+    probe_with_user_packets: bool,
+    /// The last time that a packet went to the relay: a user packet, a probe or a WireGuard message (P75).
+    last_tx_at: Option<WakeInstant>,
+    /// The last time that a data packet came from the exit: a packet for the apps or the answer of a probe (P75).
+    last_data_rx_at: Option<WakeInstant>,
+    /// The keepalive for the data packets from the exit went out before the time of WireGuard (P75), and no user packet
+    /// and no probe went out since.
+    keepalive_paid: bool,
     /// Probes sent after the last packet from the exit (Ombra patch P4, C4).
     probes_sent_since_received_traffic: usize,
     /// Whether a packet from the exit proves that the tunnel works (C4). Not after a rebind until a probe is answered:
@@ -114,6 +127,10 @@ impl LivenessChecker {
             src_ip: client_ip,
             dst_ip: ping_target_ip,
             sent_user_traffic_since_last_ping: false,
+            probe_with_user_packets: false,
+            last_tx_at: None,
+            last_data_rx_at: None,
+            keepalive_paid: false,
             probes_sent_since_received_traffic: 0,
             traffic_proves_life: true,
             busy_probes_with_large_checks: 0,
@@ -150,6 +167,49 @@ impl LivenessChecker {
     fn sent_to_relay(&mut self, now: WakeInstant) {
         self.see_if_the_relay_forgot(now);
         self.last_exchange_at = Some(now);
+        self.last_tx_at = Some(now);
+    }
+
+    /// Call for each batch with a data packet from the exit: a packet for the apps or the answer of a probe, not a
+    /// handshake message and not a keepalive (Ombra patch P75).
+    pub fn received_data(&mut self) {
+        self.received_data_at(WakeInstant::now());
+    }
+
+    fn received_data_at(&mut self, now: WakeInstant) {
+        self.last_data_rx_at = Some(now);
+    }
+
+    /// The answer of a probe came into a tunnel without traffic: no other probe waits for its answer, the probe did not
+    /// go out with user packets, and no user packet went out since. Then nothing else answers the exit, and the
+    /// WireGuard keepalive can go at once (Ombra patch P75).
+    pub fn is_quiet(&self) -> bool {
+        !self.probe_with_user_packets && !self.sent_user_traffic_since_last_ping && self.outstanding_pongs.is_empty()
+    }
+
+    /// The exit sent the last data packet [`KEEPALIVE_AFTER`] ago or earlier, and nothing went out since: the
+    /// WireGuard keepalive goes now, not 10 s after that packet (Ombra patch P75). Only one time until the next user
+    /// packet or probe: a stream that only comes in gets its keepalives from WireGuard, each 10 s, as before.
+    pub fn keepalive_is_due(&self) -> bool {
+        self.keepalive_is_due_at(WakeInstant::now())
+    }
+
+    fn keepalive_is_due_at(&self, now: WakeInstant) -> bool {
+        !MAC_CLIENT
+            && !self.keepalive_paid
+            && self.last_data_rx_at.is_some_and(|rx| {
+                self.last_tx_at.is_none_or(|tx| rx > tx) && now.saturating_duration_since(rx) >= KEEPALIVE_AFTER
+            })
+    }
+
+    /// Call when the keepalive of [`Self::is_quiet`] or [`Self::keepalive_is_due`] goes out.
+    pub fn paid_keepalive(&mut self) {
+        self.paid_keepalive_at(WakeInstant::now());
+    }
+
+    fn paid_keepalive_at(&mut self, now: WakeInstant) {
+        self.sent_to_relay(now);
+        self.keepalive_paid = true;
     }
 
     /// The relay has no connection any more, so the next poll ends the tunnel. The caller can poll at once.
@@ -227,10 +287,13 @@ impl LivenessChecker {
 
     fn sent_traffic_at(&mut self, now: WakeInstant) -> Option<Vec<u8>> {
         self.sent_to_relay(now);
+        self.keepalive_paid = false;
         if self.last_ping_sent_at.is_none_or(|last_ping| now > last_ping + BUSY_PING_PERIOD) {
             // Ping is overdue. Don't wait for next poll call.
             tracing::info!(message_id = "k5jg6f3w", "liveness checker sent_traffic returning packet");
-            return Some(self.send_ping(now, true));
+            let probe = self.send_ping(now, true);
+            self.probe_with_user_packets = true;
+            return Some(probe);
         }
         self.sent_user_traffic_since_last_ping = true;
         None
@@ -508,6 +571,8 @@ impl LivenessChecker {
         self.last_ping_sent_at = Some(now);
         self.probes_sent_since_received_traffic += 1;
         self.sent_user_traffic_since_last_ping = false;
+        self.probe_with_user_packets = false;
+        self.keepalive_paid = false;
 
         let id_seq = self.next_id_seq;
         self.next_id_seq += 1;
@@ -625,6 +690,85 @@ mod tests {
 
     fn is_large(probe: &[u8]) -> bool {
         probe.len() == usize::from(LARGE)
+    }
+
+    /// A checker of a tunnel whose first probe has its answer, as each connected tunnel.
+    fn connected(start: WakeInstant) -> LivenessChecker {
+        let mut checker = LivenessChecker::new(SMALL, None, CLIENT_IP, GATEWAY_IP);
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(start) else { panic!("no first probe") };
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), start + Duration::from_millis(20)).is_some());
+        checker.received_data_at(start + Duration::from_millis(20));
+        checker
+    }
+
+    /// Ombra patch P75: the keepalive goes with the answer of a probe only when nothing else will answer the exit.
+    #[test]
+    fn a_tunnel_is_quiet_when_the_answer_of_its_only_probe_comes_and_no_user_packet_went_out() {
+        let start = WakeInstant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut checker = connected(start);
+        assert!(checker.is_quiet());
+        // The probe of the idle tunnel, from the poll.
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(at(55_000)) else { panic!("no idle probe") };
+        assert!(!checker.is_quiet(), "a probe is open");
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), at(55_020)).is_some());
+        assert!(checker.is_quiet());
+        // A probe that goes out in one call with user packets: the apps can answer the exit themselves.
+        let probe = checker.sent_traffic_at(at(60_000)).expect("a probe with the first user packet");
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), at(60_020)).is_some());
+        assert!(!checker.is_quiet());
+        // The probe of a second later, after the last user packet: its answer ends the exchange.
+        assert!(checker.sent_traffic_at(at(60_100)).is_none());
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(at(61_000)) else { panic!("no probe after user traffic") };
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), at(61_020)).is_some());
+        assert!(checker.is_quiet());
+        // A user packet after the probe: not quiet.
+        let LivenessCheckerPoll::SendPacket(probe) = checker.poll_at(at(120_000)) else { panic!("no idle probe") };
+        assert!(checker.sent_traffic_at(at(120_010)).is_none());
+        assert!(checker.process_potential_probe_response_at(&pong(&probe), at(120_020)).is_some());
+        assert!(!checker.is_quiet());
+        // Two probes of the check after a wake: only the answer of the last one.
+        let first = checker.wake_at(at(200_000));
+        let LivenessCheckerPoll::SendPacket(second) = checker.poll_at(at(200_250)) else { panic!("no second probe") };
+        assert!(checker.process_potential_probe_response_at(&pong(&first), at(200_300)).is_some());
+        assert!(!checker.is_quiet());
+        assert!(checker.process_potential_probe_response_at(&pong(&second), at(200_320)).is_some());
+        assert!(checker.is_quiet());
+    }
+
+    /// Ombra patch P75: an exchange that ends with a data packet from the exit gets its keepalive 1 s later, one time.
+    #[test]
+    fn the_keepalive_is_due_a_second_after_the_last_data_packet_from_the_exit() {
+        let start = WakeInstant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let phone = !MAC_CLIENT;
+        let mut checker = connected(start);
+        // The answer of the first probe is such a packet.
+        assert!(!checker.keepalive_is_due_at(at(900)));
+        assert_eq!(checker.keepalive_is_due_at(at(1020)), phone);
+        checker.paid_keepalive_at(at(1020));
+        assert!(!checker.keepalive_is_due_at(at(5000)));
+        // A request of an app with its probe, and the answer. No more packet of the app.
+        let _ = checker.sent_traffic_at(at(10_000));
+        checker.received_data_at(at(10_030));
+        assert!(!checker.keepalive_is_due_at(at(10_500)));
+        assert_eq!(checker.keepalive_is_due_at(at(11_030)), phone);
+        // The app answers in time: its packet is the answer for the exit.
+        let _ = checker.sent_traffic_at(at(11_000));
+        assert!(!checker.keepalive_is_due_at(at(12_000)));
+        // A stream that only comes in: one keepalive before its time, the next ones are those of WireGuard.
+        checker.received_data_at(at(20_000));
+        assert_eq!(checker.keepalive_is_due_at(at(21_000)), phone);
+        checker.paid_keepalive_at(at(21_000));
+        checker.received_data_at(at(22_000));
+        assert!(!checker.keepalive_is_due_at(at(30_000)));
+        // The next probe ends that: the tunnel takes part in an exchange again.
+        let _ = checker.send_ping(at(60_000), false);
+        checker.received_data_at(at(60_020));
+        assert_eq!(checker.keepalive_is_due_at(at(61_020)), phone);
+        // A WireGuard message of the timers after the data packet (a keepalive, a handshake) pays too.
+        checker.sent_wg_message(at(61_030));
+        assert!(!checker.keepalive_is_due_at(at(62_000)));
     }
 
     #[test]

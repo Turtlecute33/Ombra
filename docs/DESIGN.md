@@ -79,6 +79,8 @@ Ombra/
                                (the version of the copy in rust/quinn-proto in a second step)
   scripts/lab.zsh              Runs the labs of the core on this Mac or on a phone, and compares two builds
   scripts/bench.zsh            Measures the installed app on a real link against a far end on a server
+  scripts/udpcost.c, udpcost-linux.c, threads.c   Small C tools for the cost of a UDP send (macOS, Android) and the
+                               counters of the threads of a process (macOS)
   scripts/probe/               The load program and the far end of scripts/bench.zsh (Go, standard library only)
   docs/DESIGN.md, docs/research/
   LICENSE (GPL-3.0 text), README.md
@@ -451,6 +453,10 @@ Rust P4 (Stealth/QUIC path and shared data path), in this order:
 - C1: batch TUN reads (until EAGAIN or 100 packets). C2: do not hold `wg_state` across quinn calls.
   C3: no per-packet heap copy (buffer pool). C4: a decrypted packet from the exit counts as proof
   of life for the liveness checker. C5: the 1 Hz tick log goes to DEBUG and is never persisted.
+- The radio of the phone (P75, `docs/research/lab-2027-01-android.md`): on Android the WireGuard keepalive that
+  answers the last data packet of the exit goes in the same use of the radio (with the answer of a probe of a quiet
+  tunnel, or 1 s after the last packet of an exchange), not 10 s later as WireGuard sends it. The liveness probes are
+  those of upstream.
 - D1: on a network change, rebind the QUIC endpoint to a new UDP socket bound to the new Android
   Network (`android_setsocknetwork`), keep the TUN fd and the tunnel, send a liveness probe at once.
   When the network is lost with no new one, a live tunnel first waits 5 s for the next network (P50),
@@ -561,6 +567,8 @@ Android side:
   `scripts/lab.zsh run -d` it runs on a phone through adb, with the real TUN reader and writer on a socket
   pair; `scripts/lab.zsh ab` runs two builds in turn and compares them. Method and results:
   `docs/research/lab-2026-12.md`.
+  `lab::bench::sparse_padding` counts the packets and the uses of the radio of small exchanges with pauses and of a
+  tunnel without traffic: the numbers that matter for the battery of a phone (`docs/research/lab-2027-01-android.md`).
 - LAN lab: the CPU lab with its relay and exit on another machine of the LAN (`rust/lab-relay`, a Docker
   container), so that the packets go through a real interface: `scripts/lab.zsh run -r` and `ab -r`. It has
   no real relay, no TUN of the VPN service and no utun.
